@@ -1,0 +1,6 @@
+{
+  "name": "AI Creative Studio",
+  "description": "Unified AI-powered professional video editing, multicamera synchronization, and RAG script continuity intelligence platform.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
