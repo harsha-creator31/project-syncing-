@@ -47,10 +47,13 @@ export function resolveDimensions(
 
 function escapeDrawtext(text: string): string {
   return text
+    .replace(/\r/g, '')
     .replace(/\\/g, '\\\\')
     .replace(/:/g, '\\:')
     .replace(/'/g, "\\'")
     .replace(/%/g, '\\%')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
     .replace(/\n/g, ' ');
 }
 
@@ -99,7 +102,14 @@ export async function renderTimelineToFile(req: RenderJobRequest): Promise<{
       if (t?.muted) return false;
       return c.clipType === 'video' || c.clipType === 'image';
     })
-    .sort((a, b) => a.startSec - b.startSec);
+    .sort((a, b) => {
+      const ta = tracksById.get(a.trackId);
+      const tb = tracksById.get(b.trackId);
+      const oa = ta?.cameraLabel === 'Program' ? 1000 : (ta?.orderIndex ?? 0);
+      const ob = tb?.cameraLabel === 'Program' ? 1000 : (tb?.orderIndex ?? 0);
+      if (oa !== ob) return oa - ob;
+      return a.startSec - b.startSec;
+    });
 
   const titleClips = req.timeline.clips.filter(
     (c) => c.clipType === 'title' && c.textContent.trim().length > 0,
@@ -119,7 +129,7 @@ export async function renderTimelineToFile(req: RenderJobRequest): Promise<{
   });
 
   const maxClipEnd = req.timeline.clips.reduce((m, c) => Math.max(m, c.endSec), 0);
-  const totalDuration = Math.max(1, Math.min(300, maxClipEnd || req.timeline.durationSec || 5));
+  const totalDuration = Math.max(1, Math.min(1800, maxClipEnd || req.timeline.durationSec || 5));
 
   // Write SRT if subtitles exist
   let hasSrt = false;
@@ -183,8 +193,9 @@ export async function renderTimelineToFile(req: RenderJobRequest): Promise<{
 
     const inpIdx = ensureAssetInput(asset, clip);
     const clipDur = Math.max(0.1, clip.endSec - clip.startSec);
-    const srcStart = Math.max(0, clip.sourceInSec);
-    const srcEnd = Math.max(srcStart + 0.1, clip.sourceOutSec);
+    const maxSrc = asset.durationSec > 0 ? asset.durationSec : clip.sourceOutSec;
+    const srcStart = Math.max(0, Math.min(maxSrc, clip.sourceInSec));
+    const srcEnd = Math.max(srcStart + 0.1, Math.min(maxSrc || clip.sourceOutSec, clip.sourceOutSec));
     const speed = Math.max(0.25, Math.min(4, clip.speed || 1));
 
     const vTag = `vc_${vStep}`;
@@ -253,7 +264,10 @@ export async function renderTimelineToFile(req: RenderJobRequest): Promise<{
   // Burn subtitles if present
   if (hasSrt) {
     const nextBase = `vsub_${vStep}`;
-    const escapedSrt = srtPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+    const escapedSrt = srtPath
+      .replace(/\\/g, '/')
+      .replace(/:/g, '\\:')
+      .replace(/'/g, "\\'");
     filterParts.push(
       `[${currentVideoLabel}]subtitles='${escapedSrt}':force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,MarginV=28'[${nextBase}]`,
     );
@@ -287,8 +301,9 @@ export async function renderTimelineToFile(req: RenderJobRequest): Promise<{
 
     const inpIdx = ensureAssetInput(asset, clip);
     const clipDur = Math.max(0.1, clip.endSec - clip.startSec);
-    const srcStart = Math.max(0, clip.sourceInSec);
-    const srcEnd = Math.max(srcStart + 0.1, clip.sourceOutSec);
+    const maxSrc = asset.durationSec > 0 ? asset.durationSec : clip.sourceOutSec;
+    const srcStart = Math.max(0, Math.min(maxSrc, clip.sourceInSec));
+    const srcEnd = Math.max(srcStart + 0.1, Math.min(maxSrc || clip.sourceOutSec, clip.sourceOutSec));
     const speed = Math.max(0.5, Math.min(2, clip.speed || 1));
     const aTag = `ac_${aStep}`;
 

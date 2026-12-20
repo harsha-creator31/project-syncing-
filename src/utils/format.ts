@@ -33,3 +33,7 @@ export function mediaThumbUrl(assetId: number, token: string): string {
 export function exportDownloadUrl(jobId: number, token: string): string {
   return `/api/exports/${jobId}/download?token=${encodeURIComponent(token)}`;
 }
+
+export function exportStreamUrl(jobId: number, token: string): string {
+  return `/api/exports/${jobId}/stream?token=${encodeURIComponent(token)}`;
+}

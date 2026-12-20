@@ -15,7 +15,7 @@ import type {
   StudioUser,
   UserSettings,
 } from '../types/studio.ts';
-import { formatBytes, formatDurationShort } from '../utils/format.ts';
+import { exportStreamUrl, formatBytes, formatDurationShort } from '../utils/format.ts';
 
 interface ProjectsViewProps {
   projects: ProjectRecord[];
@@ -198,14 +198,16 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
 
 interface ExportsViewProps {
   project: ProjectRecord | null;
+  token: string;
   exportsList: ExportJobRecord[];
   authFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onRefreshExports: () => Promise<void>;
-  onDownloadExport: (jobId: number) => void;
+  onDownloadExport: (jobId: number, format?: 'mp4' | 'webm') => void;
 }
 
 export const ExportsView: React.FC<ExportsViewProps> = ({
   project,
+  token,
   exportsList,
   authFetch,
   onRefreshExports,
@@ -223,13 +225,24 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
   const [audioCodec, setAudioCodec] = useState<'aac' | 'mp3'>('aac');
   const [quality, setQuality] = useState<'draft' | 'standard' | 'high'>('standard');
   const [starting, setStarting] = useState(false);
+  const [exportError, setExportError] = useState('');
+  const [previewJobId, setPreviewJobId] = useState<number | null>(null);
+
+  React.useEffect(() => {
+    if (project) {
+      setTitle(`${project.name} Master`);
+      setAspectRatio((project.aspectRatio as '16:9' | '9:16' | '1:1') || '16:9');
+      setFps(project.fps || 30);
+    }
+  }, [project?.id, project?.name, project?.aspectRatio, project?.fps]);
 
   const handleStartExport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!project) return;
     setStarting(true);
+    setExportError('');
     try {
-      await authFetch(`/api/projects/${project.id}/exports`, {
+      const res = await authFetch(`/api/projects/${project.id}/exports`, {
         method: 'POST',
         body: JSON.stringify({
           title,
@@ -243,7 +256,13 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
           quality,
         }),
       });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(d.error || 'Failed to start render export');
+      }
       await onRefreshExports();
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Failed to start export');
     } finally {
       setStarting(false);
     }
@@ -375,6 +394,12 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
             </div>
           )}
 
+          {exportError && (
+            <div className="px-3.5 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300">
+              {exportError}
+            </div>
+          )}
+
           <div className="flex justify-end">
             <button
               type="submit"
@@ -460,15 +485,33 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
                   </button>
                 )}
                 {job.status === 'completed' && (
-                  <button
-                    onClick={() => onDownloadExport(job.id)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0D11] text-xs font-semibold cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Download {job.format.toUpperCase()}
-                  </button>
+                  <>
+                    <button
+                      onClick={() => setPreviewJobId((cur) => (cur === job.id ? null : job.id))}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#191E29] hover:bg-[#232A3B] text-xs font-medium text-[#E6EAF0] cursor-pointer"
+                    >
+                      {previewJobId === job.id ? 'Hide Preview' : 'Preview'}
+                    </button>
+                    <button
+                      onClick={() => onDownloadExport(job.id, job.format)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0D11] text-xs font-semibold cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download {job.format.toUpperCase()}
+                    </button>
+                  </>
                 )}
               </div>
+              {job.status === 'completed' && previewJobId === job.id && token && (
+                <div className="w-full pt-3">
+                  <video
+                    src={exportStreamUrl(job.id, token)}
+                    controls
+                    playsInline
+                    className="w-full max-w-2xl rounded-xl bg-black max-h-[360px]"
+                  />
+                </div>
+              )}
             </div>
           ))
         )}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { onIdTokenChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
+  ArrowLeft,
   Bot,
   Clapperboard,
   Download,
@@ -14,7 +15,14 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
+import {
+  auth,
+  authFetch,
+  handleRedirectResult,
+  isInAppBrowser,
+  logOut,
+  signInWithGoogle,
+} from './lib/firebase.ts';
 import type {
   AiConversationMessage,
   AiTaskRecord,
@@ -37,7 +45,10 @@ import { MediaLibraryView } from './components/MediaLibraryView.tsx';
 import { VideoStudioView } from './components/VideoStudioView.tsx';
 import { MulticamView } from './components/MulticamView.tsx';
 import { ScriptIntelligenceView } from './components/ScriptIntelligenceView.tsx';
-import { AiStudioAssistantView } from './components/AiStudioAssistantView.tsx';
+import {
+  AiStudioAssistantView,
+  type PipelineStageEvent,
+} from './components/AiStudioAssistantView.tsx';
 import {
   ExportsView,
   ProjectsView,
@@ -63,8 +74,13 @@ export default function App() {
   const [idToken, setIdToken] = useState('');
   const [studioUser, setStudioUser] = useState<StudioUser | null>(null);
   const [authError, setAuthError] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    const hash = typeof window !== 'undefined' ? window.location.hash.replace('#', '') : '';
+    return NAV_ITEMS.some((i) => i.id === hash) ? (hash as NavTab) : 'dashboard';
+  });
+  const [tabHistory, setTabHistory] = useState<NavTab[]>([]);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -82,35 +98,123 @@ export default function App() {
   const [contradictions, setContradictions] = useState<ScriptContradiction[]>([]);
   const [aiMessages, setAiMessages] = useState<AiConversationMessage[]>([]);
   const [aiTasks, setAiTasks] = useState<AiTaskRecord[]>([]);
+  const [pipelineStages, setPipelineStages] = useState<PipelineStageEvent[]>([]);
   const [exportsList, setExportsList] = useState<ExportJobRecord[]>([]);
   const [starterLoading, setStarterLoading] = useState(false);
+  const [dataError, setDataError] = useState('');
 
   const autosaveTimerRef = useRef<number | null>(null);
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
-  // Listen to Firebase Auth state
+  // Navigate with browser history support so phone/browser Back button works smoothly
+  const navigateTo = useCallback((nextTab: NavTab, options?: { replace?: boolean }) => {
+    setMobileNavOpen(false);
+    setActiveTab((prev) => {
+      if (prev === nextTab) return prev;
+      if (!options?.replace) {
+        setTabHistory((h) => [...h.slice(-19), prev]);
+        try {
+          window.history.pushState({ tab: nextTab }, '', `#${nextTab}`);
+        } catch {
+          // ignore restricted history environments
+        }
+      } else {
+        try {
+          window.history.replaceState({ tab: nextTab }, '', `#${nextTab}`);
+        } catch {
+          // ignore
+        }
+      }
+      return nextTab;
+    });
+  }, []);
+
+  const goBack = useCallback(() => {
+    setMobileNavOpen(false);
+    setTabHistory((prev) => {
+      if (prev.length > 0) {
+        const target = prev[prev.length - 1];
+        setActiveTab(target);
+        try {
+          window.history.replaceState({ tab: target }, '', `#${target}`);
+        } catch {
+          // ignore
+        }
+        return prev.slice(0, -1);
+      }
+      setActiveTab('dashboard');
+      try {
+        window.history.replaceState({ tab: 'dashboard' }, '', '#dashboard');
+      } catch {
+        // ignore
+      }
+      return [];
+    });
+  }, []);
+
+  // Listen to browser/mobile Back & Forward buttons
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
+    try {
+      window.history.replaceState({ tab: activeTab }, '', `#${activeTab}`);
+    } catch {
+      // ignore
+    }
+    const handlePopState = (ev: PopStateEvent) => {
+      const stateTab = (ev.state as { tab?: string } | null)?.tab;
+      const hashTab = window.location.hash.replace('#', '');
+      const candidate = stateTab || hashTab || 'dashboard';
+      if (NAV_ITEMS.some((i) => i.id === candidate)) {
+        setActiveTab(candidate as NavTab);
+        setMobileNavOpen(false);
+      } else {
+        setActiveTab('dashboard');
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Handle mobile redirect sign-in completion & keep Firebase ID token fresh
+  useEffect(() => {
+    let active = true;
+    void handleRedirectResult().catch((err) => {
+      if (active) {
+        setAuthError(err instanceof Error ? err.message : 'Mobile sign-in redirect failed');
+      }
+    });
+
+    const unsub = onIdTokenChanged(auth, async (user) => {
+      if (!active) return;
       setFbUser(user);
       if (user) {
         try {
           const tok = await user.getIdToken();
-          setIdToken(tok);
+          if (active) setIdToken(tok);
           const meRes = await authFetch('/api/auth/me');
           if (meRes.ok) {
             const data = (await meRes.json()) as { user: StudioUser };
-            setStudioUser(data.user);
+            if (active) setStudioUser(data.user);
+          } else {
+            const errBody = (await meRes.json().catch(() => ({}))) as { error?: string };
+            if (active) setDataError(errBody.error || 'Could not load profile from database.');
           }
         } catch (err) {
           console.error('Session bootstrap error:', err);
+          if (active) {
+            setDataError(err instanceof Error ? err.message : 'Database connection error.');
+          }
         }
       } else {
         setIdToken('');
         setStudioUser(null);
       }
-      setAuthLoading(false);
+      if (active) setAuthLoading(false);
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   const loadProjects = useCallback(async () => {
@@ -198,7 +302,7 @@ export default function App() {
     }
   }, [fbUser, activeProjectId, loadProjectData]);
 
-  // WebSocket live export progress listener
+  // WebSocket live export progress & multi-agent pipeline listener
   useEffect(() => {
     if (!fbUser) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -212,7 +316,30 @@ export default function App() {
           progress?: number;
           status?: ExportJobRecord['status'];
           errorMessage?: string;
+          agent?: string;
+          detail?: string;
+          stepIndex?: number;
+          totalSteps?: number;
+          timestamp?: string;
         };
+        if (
+          msg.type === 'agent_pipeline_step' &&
+          msg.projectId === activeProjectId &&
+          msg.agent
+        ) {
+          const stepEvent: PipelineStageEvent = {
+            agent: msg.agent,
+            status: (msg.status as unknown as PipelineStageEvent['status']) || 'running',
+            detail: msg.detail || '',
+            stepIndex: msg.stepIndex ?? 0,
+            totalSteps: msg.totalSteps ?? 7,
+            timestamp: msg.timestamp || new Date().toISOString(),
+          };
+          setPipelineStages((prev) => {
+            const filtered = prev.filter((s) => s.agent !== stepEvent.agent);
+            return [...filtered, stepEvent];
+          });
+        }
         if (
           (msg.type === 'export_progress' ||
             msg.type === 'export_completed' ||
@@ -231,7 +358,7 @@ export default function App() {
                 : j,
             ),
           );
-          if (msg.type === 'export_completed' && activeProjectId) {
+          if ((msg.type === 'export_completed' || msg.type === 'export_failed') && activeProjectId) {
             void authFetch(`/api/projects/${activeProjectId}/exports`).then(async (r) => {
               if (r.ok) {
                 const d = (await r.json()) as { exports: ExportJobRecord[] };
@@ -343,7 +470,7 @@ export default function App() {
     const nextClips = [...timeline.clips, clip];
     const maxDur = Math.max(1, nextClips.reduce((m, c) => Math.max(m, c.endSec), 0));
     handleUpdateTimeline({ ...timeline, clips: nextClips, durationSec: maxDur }, true);
-    setActiveTab('video-studio');
+    navigateTo('video-studio');
   };
 
   const handleLoadStarterKit = async () => {
@@ -355,28 +482,38 @@ export default function App() {
       });
       if (res.ok) {
         await loadProjectData(activeProjectId);
+      } else {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        setDataError(d.error || 'Failed to generate starter studio kit');
       }
     } finally {
       setStarterLoading(false);
     }
   };
 
-  const handleDownloadExport = async (jobId: number) => {
+  const handleDownloadExport = async (jobId: number, format: 'mp4' | 'webm' = 'mp4') => {
     const freshToken = auth.currentUser ? await auth.currentUser.getIdToken() : idToken;
     const link = document.createElement('a');
     link.href = exportDownloadUrl(jobId, freshToken);
-    link.download = `export_${jobId}.mp4`;
+    link.download = `export_${jobId}.${format}`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (preferRedirect = false) => {
     setAuthError('');
+    setSigningIn(true);
     try {
-      await signInWithGoogle();
+      const res = await signInWithGoogle({ preferRedirect });
+      if (res === 'redirecting') {
+        // Browser will navigate away to Google sign-in
+        return;
+      }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign-in failed');
+    } finally {
+      setSigningIn(false);
     }
   };
 
@@ -389,36 +526,50 @@ export default function App() {
   }
 
   if (!fbUser) {
+    const inAppBrowser = isInAppBrowser();
     return (
-      <div className="min-h-screen bg-[#0B0D11] flex items-center justify-center p-6">
+      <div className="min-h-screen bg-[#0B0D11] flex items-center justify-center p-4 sm:p-6">
         <div className="max-w-4xl w-full grid grid-cols-1 md:grid-cols-12 rounded-2xl overflow-hidden border border-[#232836] bg-[#11141B]">
-          <div className="md:col-span-6 p-8 sm:p-10 flex flex-col justify-between gap-8">
+          <div className="md:col-span-6 p-6 sm:p-10 flex flex-col justify-between gap-8">
             <div className="space-y-4">
               <p className="text-xs font-medium text-amber-400">AI Creative Studio</p>
               <h1 className="text-2xl sm:text-3xl font-semibold text-[#F1F5F9] tracking-tight text-balance">
                 Video Editing & Script Intelligence
               </h1>
               <p className="text-sm text-[#94A3B8] leading-relaxed">
-                Sign in with your Google account to create projects, synchronize multicam footage, edit on a nonlinear timeline, render MP4 exports, and audit multi-episode scripts.
+                Sign in with your Google account to create projects, upload clips or scripts with a single prompt, and let connected AI agents automatically edit, audit, and render MP4 exports.
               </p>
             </div>
 
             <div className="space-y-3">
+              {inAppBrowser && (
+                <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                  You appear to be using an in-app browser. If Google blocks sign-in, open this URL in Chrome or Safari.
+                </p>
+              )}
               {authError && (
                 <p className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">
                   {authError}
                 </p>
               )}
               <button
-                onClick={handleGoogleSignIn}
-                className="w-full py-3 px-5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0D11] text-sm font-semibold transition-colors cursor-pointer"
+                onClick={() => void handleGoogleSignIn(false)}
+                disabled={signingIn}
+                className="w-full py-3 px-5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0D11] text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60"
               >
-                Sign in with Google
+                {signingIn ? 'Opening Google Sign-In...' : 'Sign in with Google'}
+              </button>
+              <button
+                onClick={() => void handleGoogleSignIn(true)}
+                disabled={signingIn}
+                className="w-full py-2.5 px-5 rounded-lg bg-[#191E29] hover:bg-[#232A3B] border border-[#2B3345] text-[#E6EAF0] text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
+              >
+                Mobile Redirect Sign-In (Recommended if popup fails)
               </button>
             </div>
           </div>
 
-          <div className="md:col-span-6 min-h-[240px] relative bg-[#07090C]">
+          <div className="md:col-span-6 min-h-[200px] sm:min-h-[240px] relative bg-[#07090C]">
             <img
               src="/src/assets/images/studio_suite_banner_1797582243997.jpg"
               alt="AI Creative Studio workstation"
@@ -463,7 +614,7 @@ export default function App() {
             return (
               <button
                 key={id}
-                onClick={() => setActiveTab(id)}
+                onClick={() => navigateTo(id)}
                 className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   active
                     ? 'bg-amber-500/15 text-amber-300'
@@ -493,16 +644,30 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Top Bar */}
-      <header className="lg:hidden sticky top-0 z-40 h-14 px-4 bg-[#0E1117] border-b border-[#1E2330] flex items-center justify-between gap-4">
-        <span className="font-display font-semibold text-base text-[#F1F5F9] whitespace-nowrap">
-          AI Creative Studio
-        </span>
-        <div className="flex items-center gap-2">
+      {/* Mobile Top Bar with Back Button */}
+      <header className="lg:hidden sticky top-0 z-40 h-14 px-3 bg-[#0E1117] border-b border-[#1E2330] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {activeTab !== 'dashboard' && (
+            <button
+              onClick={goBack}
+              className="p-2 rounded-lg bg-[#161A23] text-[#E6EAF0] hover:text-amber-300 cursor-pointer shrink-0"
+              aria-label="Go back"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            onClick={() => navigateTo('dashboard')}
+            className="font-display font-semibold text-sm text-[#F1F5F9] whitespace-nowrap truncate cursor-pointer"
+          >
+            AI Creative Studio
+          </button>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
           <select
             value={activeProjectId ?? ''}
             onChange={(e) => setActiveProjectId(Number(e.target.value))}
-            className="max-w-[140px] px-2 py-1.5 rounded bg-[#161A23] border border-[#232836] text-xs text-[#E6EAF0]"
+            className="max-w-[120px] px-2 py-1.5 rounded bg-[#161A23] border border-[#232836] text-xs text-[#E6EAF0]"
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -522,14 +687,11 @@ export default function App() {
 
       {/* Mobile Navigation Drawer */}
       {mobileNavOpen && (
-        <div className="lg:hidden fixed inset-x-0 top-14 bottom-0 bg-[#0E1117] z-50 p-4 overflow-y-auto space-y-1">
+        <div className="lg:hidden fixed inset-x-0 top-14 bottom-16 bg-[#0E1117] z-50 p-4 overflow-y-auto space-y-1">
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
-              onClick={() => {
-                setActiveTab(id);
-                setMobileNavOpen(false);
-              }}
+              onClick={() => navigateTo(id)}
               className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg text-sm font-medium cursor-pointer ${
                 activeTab === id
                   ? 'bg-amber-500/15 text-amber-300'
@@ -544,8 +706,49 @@ export default function App() {
       )}
 
       {/* Main Content Viewport */}
-      <main className="flex-1 lg:pl-60 min-w-0">
-        <div className="p-4 sm:p-6 max-w-[1600px] mx-auto">
+      <main className="flex-1 lg:pl-60 min-w-0 pb-20 lg:pb-0">
+        <div className="p-4 sm:p-6 max-w-[1600px] mx-auto space-y-4">
+          {/* Consistent Back / Home bar on every sub-page */}
+          {activeTab !== 'dashboard' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1E2330]">
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={goBack}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161A23] hover:bg-[#1F2533] border border-[#262C3B] text-xs font-medium text-[#E6EAF0] cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-amber-400" />
+                  Back
+                </button>
+                <button
+                  onClick={() => navigateTo('dashboard')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#11141B] hover:bg-[#191E29] border border-[#232836] text-xs text-[#94A3B8] hover:text-[#F1F5F9] cursor-pointer"
+                >
+                  <Home className="w-3.5 h-3.5" />
+                  Home
+                </button>
+              </div>
+              <span className="text-xs text-[#64748B]">
+                {NAV_ITEMS.find((i) => i.id === activeTab)?.label}
+              </span>
+            </div>
+          )}
+
+          {dataError && (
+            <div className="px-4 py-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300 flex items-center justify-between gap-3">
+              <span>{dataError}</span>
+              <button
+                onClick={() => {
+                  setDataError('');
+                  void loadProjects();
+                  if (activeProjectId) void loadProjectData(activeProjectId);
+                }}
+                className="px-2.5 py-1 rounded bg-red-500/20 hover:bg-red-500/30 text-red-200 font-medium cursor-pointer shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {activeTab === 'dashboard' && (
             <DashboardView
               projects={projects}
@@ -557,8 +760,8 @@ export default function App() {
               aiTasks={aiTasks}
               starterLoading={starterLoading}
               onSelectProject={(id) => setActiveProjectId(id)}
-              onCreateProject={() => setActiveTab('projects')}
-              onNavigate={(tab) => setActiveTab(tab)}
+              onCreateProject={() => navigateTo('projects')}
+              onNavigate={(tab) => navigateTo(tab)}
               onLoadStarterKit={handleLoadStarterKit}
               onDownloadExport={handleDownloadExport}
             />
@@ -594,8 +797,8 @@ export default function App() {
               onUndo={handleUndo}
               onRedo={handleRedo}
               onSaveNow={() => void persistTimeline(timeline)}
-              onOpenExport={() => setActiveTab('exports')}
-              onOpenAiAssistant={() => setActiveTab('ai-editor')}
+              onOpenExport={() => navigateTo('exports')}
+              onOpenAiAssistant={() => navigateTo('ai-editor')}
               onChangeAspectRatio={async (ratio) => {
                 const res = await authFetch(`/api/projects/${activeProject.id}`, {
                   method: 'PUT',
@@ -626,7 +829,7 @@ export default function App() {
                 }
               }}
               onUpdateTimeline={handleUpdateTimeline}
-              onOpenExport={() => setActiveTab('exports')}
+              onOpenExport={() => navigateTo('exports')}
             />
           )}
 
@@ -634,24 +837,24 @@ export default function App() {
             <AiStudioAssistantView
               projectId={activeProjectId}
               mode={activeTab}
+              token={idToken}
+              assets={assets}
+              exportsList={exportsList}
               messages={aiMessages}
               tasks={aiTasks}
+              pipelineStages={pipelineStages}
               authFetch={authFetch}
               onRefreshAi={async () => {
-                const res = await authFetch(`/api/projects/${activeProjectId}/ai/history`);
-                if (res.ok) {
-                  const d = (await res.json()) as {
-                    messages: AiConversationMessage[];
-                    tasks: AiTaskRecord[];
-                  };
-                  setAiMessages(d.messages);
-                  setAiTasks(d.tasks);
-                }
                 await loadProjectData(activeProjectId);
               }}
               onTimelineExecuted={(tl) => setTimeline(tl)}
-              onNavigate={(tab) => setActiveTab(tab)}
-              onOpenExport={() => setActiveTab('exports')}
+              onExportQueued={(job) => {
+                setExportsList((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+              }}
+              onDownloadExport={handleDownloadExport}
+              onClearPipeline={() => setPipelineStages([])}
+              onNavigate={(tab) => navigateTo(tab)}
+              onOpenExport={() => navigateTo('exports')}
             />
           )}
 
@@ -684,7 +887,7 @@ export default function App() {
               projects={projects}
               activeProjectId={activeProjectId}
               onSelectProject={(id) => setActiveProjectId(id)}
-              onNavigate={(tab) => setActiveTab(tab)}
+              onNavigate={(tab) => navigateTo(tab)}
               onCreateProject={async (payload) => {
                 const res = await authFetch('/api/projects', {
                   method: 'POST',
@@ -706,6 +909,7 @@ export default function App() {
           {activeTab === 'exports' && (
             <ExportsView
               project={activeProject}
+              token={idToken}
               exportsList={exportsList}
               authFetch={authFetch}
               onRefreshExports={async () => {
@@ -738,6 +942,33 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {/* Mobile Bottom Quick Navigation Bar */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 h-16 bg-[#0E1117]/95 backdrop-blur border-t border-[#1E2330] grid grid-cols-5">
+        {(
+          [
+            { id: 'dashboard', label: 'Home', icon: Home },
+            { id: 'ai-editor', label: 'Auto AI', icon: Wand2 },
+            { id: 'video-studio', label: 'Studio', icon: Film },
+            { id: 'script-intel', label: 'Scripts', icon: FileSearch },
+            { id: 'exports', label: 'Exports', icon: Download },
+          ] as Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }>
+        ).map(({ id, label, icon: Icon }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              onClick={() => navigateTo(id)}
+              className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium cursor-pointer ${
+                active ? 'text-amber-400' : 'text-[#94A3B8]'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

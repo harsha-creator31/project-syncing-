@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { GoogleGenAI } from '@google/genai';
 import type {
@@ -46,6 +47,33 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
     }
   }
   throw lastError;
+}
+
+function safeParseJson<T>(raw: string | undefined, fallback: T): T {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return fallback;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const startObj = cleaned.indexOf('{');
+    const endObj = cleaned.lastIndexOf('}');
+    if (startObj !== -1 && endObj > startObj) {
+      try {
+        return JSON.parse(cleaned.slice(startObj, endObj + 1)) as T;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }
+}
+
+function shortId(): string {
+  return crypto.randomUUID().slice(0, 8);
 }
 
 export async function generateEmbedding(text: string): Promise<number[]> {
@@ -205,14 +233,14 @@ Do NOT invent scenes, dialogue, or timestamps outside 0 to ${params.durationSec}
     }),
   );
 
-  const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+  const parsed = safeParseJson<{
     summary?: string;
     visualTags?: string[];
     audioQuality?: string;
     scenes?: Array<{ startSec: number; endSec: number; description: string }>;
     speakerSegments?: Array<{ startSec: number; endSec: number; speaker: string }>;
     transcript?: MediaTranscriptSegment[];
-  };
+  }>(interaction.output_text, {});
 
   return {
     aiAnalysis: {
@@ -282,7 +310,7 @@ ${JSON.stringify(summaryPayload, null, 2)}`,
     }),
   );
 
-  const parsed = JSON.parse(interaction.output_text?.trim() || '{"switches":[]}') as {
+  const parsed = safeParseJson<{
     switches?: Array<{
       startSec: number;
       endSec: number;
@@ -291,10 +319,10 @@ ${JSON.stringify(summaryPayload, null, 2)}`,
       speaker: string;
       reason: string;
     }>;
-  };
+  }>(interaction.output_text, { switches: [] });
 
   return (parsed.switches ?? []).map((sw, idx) => ({
-    id: `sw_${Date.now()}_${idx}`,
+    id: `sw_${shortId()}_${idx}`,
     startSec: Math.max(0, sw.startSec),
     endSec: Math.min(params.totalDurationSec || sw.endSec, sw.endSec),
     assetId: sw.assetId,
@@ -437,7 +465,7 @@ User Instruction: "${params.instruction}"`,
     }),
   );
 
-  const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+  const parsed = safeParseJson<{
     intent?: 'answer' | 'plan';
     selectedAgent?: string;
     reply?: string;
@@ -450,7 +478,7 @@ User Instruction: "${params.instruction}"`,
       description: string;
       parametersJson: string;
     }>;
-  };
+  }>(interaction.output_text, {});
 
   const steps: EditingPlanStep[] = (parsed.steps ?? []).map((s, i) => {
     let parameters: Record<string, unknown> = {};
@@ -505,7 +533,7 @@ export function applyEditingStepsToTimeline(params: {
     );
     if (existing) return existing;
     const created: TimelineTrack = {
-      id: `trk_${trackType}_${next.tracks.length + 1}_${Date.now()}`,
+      id: `trk_${trackType}_${next.tracks.length + 1}_${shortId()}`,
       name,
       trackType,
       orderIndex: next.tracks.length,
@@ -528,7 +556,7 @@ export function applyEditingStepsToTimeline(params: {
     const srcOut = sourceOut ?? Math.max(0.5, asset.durationSec || 5);
     const dur = Math.max(0.5, srcOut - sourceIn);
     return {
-      id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: `clip_${shortId()}`,
       trackId,
       assetId: asset.id,
       clipType: asset.mediaType,
@@ -593,8 +621,15 @@ export function applyEditingStepsToTimeline(params: {
       case 'sync_multicam': {
         const videoAssets = params.assets.filter((a) => a.mediaType === 'video');
         const audioAssets = params.assets.filter((a) => a.mediaType === 'audio');
-        next.clips = [];
-        next.tracks = [];
+        const preservedTracks = next.tracks.filter(
+          (t) => t.trackType === 'overlay' || t.trackType === 'subtitle',
+        );
+        const preservedTrackIds = new Set(preservedTracks.map((t) => t.id));
+        const preservedClips = next.clips.filter(
+          (c) => preservedTrackIds.has(c.trackId) || c.clipType === 'title' || c.clipType === 'subtitle',
+        );
+        next.clips = [...preservedClips];
+        next.tracks = [...preservedTracks];
 
         videoAssets.forEach((asset, idx) => {
           const camLabel = asset.cameraLabel || `Cam ${idx + 1}`;
@@ -616,7 +651,7 @@ export function applyEditingStepsToTimeline(params: {
           timestamp: ts,
           agent: step.agent,
           status: 'completed',
-          detail: `Aligned ${videoAssets.length} camera tracks and ${audioAssets.length} audio tracks using waveform correlation.`,
+          detail: `Aligned ${videoAssets.length} camera tracks and ${audioAssets.length} audio tracks using waveform correlation (preserved existing titles/subtitles).`,
         });
         break;
       }
@@ -774,7 +809,7 @@ export function applyEditingStepsToTimeline(params: {
         const outroText = String(step.parameters?.outroText || 'Thank You for Watching');
         const currentEnd = next.clips.reduce((m, c) => Math.max(m, c.endSec), 5);
         next.clips.push({
-          id: `title_intro_${Date.now()}`,
+          id: `title_intro_${shortId()}`,
           trackId: ovTrack.id,
           assetId: null,
           clipType: 'title',
@@ -801,7 +836,7 @@ export function applyEditingStepsToTimeline(params: {
           cameraAngle: '',
         });
         next.clips.push({
-          id: `title_outro_${Date.now()}`,
+          id: `title_outro_${shortId()}`,
           trackId: ovTrack.id,
           assetId: null,
           clipType: 'title',
@@ -844,7 +879,7 @@ export function applyEditingStepsToTimeline(params: {
           for (const seg of asset.transcriptJson ?? []) {
             if (!seg.text?.trim()) continue;
             next.clips.push({
-              id: `sub_${Date.now()}_${subCount++}`,
+              id: `sub_${shortId()}_${subCount++}`,
               trackId: subTrack.id,
               assetId: asset.id,
               clipType: 'subtitle',
@@ -1058,7 +1093,7 @@ ${params.rawText.slice(0, 60000)}`,
     }),
   );
 
-  const parsed = JSON.parse(interaction.output_text?.trim() || '{"scenes":[]}') as {
+  const parsed = safeParseJson<{
     scenes?: Array<{
       episodeNumber: number;
       sceneNumber: string;
@@ -1072,7 +1107,7 @@ ${params.rawText.slice(0, 60000)}`,
       summary: string;
       rawContent: string;
     }>;
-  };
+  }>(interaction.output_text, { scenes: [] });
 
   const scenes = parsed.scenes ?? [];
   const enriched = [];
@@ -1211,7 +1246,7 @@ Only report issues supported by exact passages from the provided scenes. Clearly
     }),
   );
 
-  const parsed = JSON.parse(interaction.output_text?.trim() || '{"issues":[]}') as {
+  const parsed = safeParseJson<{
     issues?: Array<{
       title: string;
       category: 'character' | 'knowledge' | 'object' | 'dialogue' | 'timeline' | 'location' | 'storyline';
@@ -1225,9 +1260,148 @@ Only report issues supported by exact passages from the provided scenes. Clearly
       suggestion: string;
       confidence: number;
     }>;
-  };
+  }>(interaction.output_text, { issues: [] });
 
   return parsed.issues ?? [];
+}
+
+export function buildAutonomousStudioPlan(params: {
+  instruction: string;
+  assets: MediaAsset[];
+  scriptScenesCount: number;
+  aspectRatio?: '16:9' | '9:16' | '1:1';
+  resolution?: '720p' | '1080p' | '4k';
+}): EditingPlanStep[] {
+  const lower = params.instruction.toLowerCase();
+  const videos = params.assets.filter((a) => a.mediaType === 'video');
+  const audios = params.assets.filter((a) => a.mediaType === 'audio');
+  const hasVisuals = params.assets.some((a) => a.mediaType === 'video' || a.mediaType === 'image');
+  const hasTranscripts = params.assets.some((a) => (a.transcriptJson?.length ?? 0) > 0);
+  const steps: EditingPlanStep[] = [];
+
+  if (videos.length >= 2 && (lower.includes('sync') || lower.includes('multicam') || lower.includes('camera') || lower.includes('angle') || lower.includes('podcast') || audios.length > 0)) {
+    steps.push({
+      id: `auto_sync_${shortId()}`,
+      agent: 'Audio Synchronization Agent',
+      action: 'sync_multicam',
+      description: `Synchronize ${videos.length} cameras and ${audios.length} audio tracks using waveform correlation`,
+      parameters: {},
+    });
+    if (audios.length > 0) {
+      steps.push({
+        id: `auto_aud_${shortId()}`,
+        agent: 'Audio Enhancement Agent',
+        action: 'select_main_audio',
+        description: `Set "${audios[0].originalName}" as primary audio and mute secondary camera mics`,
+        parameters: { assetId: audios[0].id },
+      });
+    }
+    steps.push({
+      id: `auto_mc_${shortId()}`,
+      agent: 'Multicam Editing Agent',
+      action: 'multicam_auto_switch',
+      description: 'Generate speaker-driven multicam switches on Program track',
+      parameters: {},
+    });
+  } else if (hasVisuals) {
+    steps.push({
+      id: `auto_arr_${shortId()}`,
+      agent: 'Video Editing Agent',
+      action: 'arrange_clips',
+      description: `Assemble all ${params.assets.length} uploaded assets into a polished sequence`,
+      parameters: {},
+    });
+  }
+
+  if (hasVisuals && (lower.includes('silence') || lower.includes('pause') || lower.includes('tight') || lower.includes('auto') || lower.includes('best'))) {
+    steps.push({
+      id: `auto_sil_${shortId()}`,
+      agent: 'Video Editing Agent',
+      action: 'cut_silences',
+      description: 'Trim dead-air silent pauses detected in audio tracks',
+      parameters: {},
+    });
+  }
+
+  if (hasVisuals && (lower.includes('highlight') || lower.includes('reel') || lower.includes('short') || lower.includes('viral'))) {
+    steps.push({
+      id: `auto_hl_${shortId()}`,
+      agent: 'Video Editing Agent',
+      action: 'create_highlights',
+      description: 'Create punchy highlight assembly tailored for social distribution',
+      parameters: { maxDurationSec: lower.includes('15') ? 15 : lower.includes('60') ? 60 : 30 },
+    });
+  }
+
+  if (hasVisuals) {
+    steps.push({
+      id: `auto_col_${shortId()}`,
+      agent: 'Video Editing Agent',
+      action: 'color_consistency',
+      description: 'Apply balanced contrast, saturation, and exposure profile across clips',
+      parameters: { contrast: 1.06, saturation: 1.05, brightness: 0.02 },
+    });
+    steps.push({
+      id: `auto_tr_${shortId()}`,
+      agent: 'Video Editing Agent',
+      action: 'add_transitions',
+      description: 'Apply smooth fade transitions between visual segments',
+      parameters: { transition: 'fade' },
+    });
+    steps.push({
+      id: `auto_bal_${shortId()}`,
+      agent: 'Audio Enhancement Agent',
+      action: 'balance_audio',
+      description: 'Normalize audio levels and apply smooth fade envelopes',
+      parameters: {},
+    });
+  }
+
+  if (hasTranscripts || lower.includes('subtitle') || lower.includes('caption')) {
+    steps.push({
+      id: `auto_sub_${shortId()}`,
+      agent: 'Subtitle Agent',
+      action: 'generate_subtitles',
+      description: 'Generate timed caption overlays from extracted speech transcripts',
+      parameters: {},
+    });
+  }
+
+  const ratio: '16:9' | '9:16' | '1:1' =
+    lower.includes('9:16') || lower.includes('vertical') || lower.includes('reel') || lower.includes('short') || lower.includes('tiktok')
+      ? '9:16'
+      : lower.includes('1:1') || lower.includes('square')
+        ? '1:1'
+        : params.aspectRatio || '16:9';
+
+  steps.push({
+    id: `auto_ar_${shortId()}`,
+    agent: 'Project Manager Agent',
+    action: 'set_aspect_ratio',
+    description: `Set sequence framing to ${ratio}`,
+    parameters: { aspectRatio: ratio },
+  });
+
+  if (params.scriptScenesCount > 0) {
+    steps.push({
+      id: `auto_scr_${shortId()}`,
+      agent: 'Script Intelligence Agent',
+      action: 'analyze_script_contradictions',
+      description: 'Audit uploaded scripts for cross-episode continuity contradictions',
+      parameters: {},
+    });
+  }
+
+  const res = lower.includes('4k') ? '4k' : lower.includes('720') ? '720p' : params.resolution || '1080p';
+  steps.push({
+    id: `auto_exp_${shortId()}`,
+    agent: 'Export Agent',
+    action: 'prepare_export',
+    description: `Prepare ${res} ${ratio} verified render output`,
+    parameters: { resolution: res, aspectRatio: ratio },
+  });
+
+  return steps;
 }
 
 export async function queryScriptKnowledgeBase(params: {

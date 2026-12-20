@@ -35,7 +35,7 @@ interface DashboardViewProps {
   onCreateProject: () => void;
   onNavigate: (tab: NavTab) => void;
   onLoadStarterKit: () => void;
-  onDownloadExport: (jobId: number) => void;
+  onDownloadExport: (jobId: number, format?: 'mp4' | 'webm') => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -85,6 +85,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
             {activeProject && (
               <>
+                <button
+                  onClick={() => onNavigate('ai-editor')}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0D11] text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Wand2 className="w-4 h-4" />
+                  AI Auto-Producer (Upload + Prompt)
+                </button>
                 <button
                   onClick={() => onNavigate('video-studio')}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#1A202C] hover:bg-[#232A3B] text-[#E6EAF0] border border-[#2B3345] text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -297,7 +304,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </div>
                   {job.status === 'completed' && (
                     <button
-                      onClick={() => onDownloadExport(job.id)}
+                      onClick={() => onDownloadExport(job.id, job.format)}
                       className="p-2 rounded-lg bg-[#191E29] hover:bg-[#232A3B] text-amber-400 transition-colors cursor-pointer shrink-0"
                       title="Download rendered file"
                     >

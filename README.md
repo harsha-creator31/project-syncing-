@@ -39,7 +39,7 @@ A unified, full-stack multimedia post-production and narrative continuity platfo
 
 ```text
 ├── server.ts                       # Express API, WebSocket hub, Multer uploads, Vite integration
-├── src/db/
+├── drizzle.config / src/db/
 │   ├── schema.ts                   # Normalized PostgreSQL schema (13 tables)
 │   ├── drizzle.config.ts           # Drizzle Kit configuration
 │   ├── index.ts                    # pg.Pool connection manager
@@ -65,3 +65,60 @@ A unified, full-stack multimedia post-production and narrative continuity platfo
 │   ├── types/studio.ts             # Shared TypeScript interfaces
 │   └── App.tsx                     # Root application shell
 └── package.json
+```
+
+---
+
+## Environment Variables
+
+Configure the following environment variables in `.env` (never commit secrets):
+
+```env
+GEMINI_API_KEY="your_gemini_api_key"
+APP_URL="http://localhost:3000"
+
+# PostgreSQL Connection Parameters
+SQL_HOST="127.0.0.1"
+SQL_USER="your_db_user"
+SQL_PASSWORD="your_db_password"
+SQL_DB_NAME="your_database_name"
+SQL_ADMIN_USER="your_admin_user"
+SQL_ADMIN_PASSWORD="your_admin_password"
+```
+
+---
+
+## Prerequisites & Local Setup
+
+1. **System Dependencies**: Ensure **Node.js 20+** and **FFmpeg / FFprobe** are installed and available on your `PATH`:
+   ```bash
+   ffmpeg -version
+   ffprobe -version
+   ```
+2. **Install npm Dependencies**:
+   ```bash
+   npm install
+   ```
+3. **Push Database Schema**:
+   ```bash
+   npx drizzle-kit push --config=src/db/drizzle.config.ts
+   ```
+4. **Run Development Server**:
+   ```bash
+   npm run dev
+   ```
+   The app runs on `http://localhost:3000`.
+
+5. **Production Build & Start**:
+   ```bash
+   npm run build
+   npm run start
+   ```
+
+---
+
+## Quick Start Inside the App
+
+1. Sign in with Google.
+2. Open the **Dashboard** and click **Load Sample Studio Kit** to generate playable camera footage, an external microphone WAV track, and multi-episode scripts automatically—or upload your own media and scripts.
+3. Explore **Multicam Editor** to run audio waveform sync & AI camera switching, **Video Studio** to fine-tune the timeline, **Export History** to render and download an MP4, and **Script Intelligence** to audit continuity contradictions.

@@ -7,7 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import multer from 'multer';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 
 import { db } from './src/db/index.ts';
 import {
@@ -44,6 +44,7 @@ import { extractScriptText } from './src/server/scriptParser.ts';
 import {
   analyzeUploadedMediaWithGemini,
   applyEditingStepsToTimeline,
+  buildAutonomousStudioPlan,
   detectScriptContradictions,
   extractAndEmbedScriptScenes,
   generateMulticamSwitchPlanWithGemini,
@@ -98,8 +99,60 @@ const uploadStorage = multer.diskStorage({
 
 const uploadMiddleware = multer({
   storage: uploadStorage,
-  limits: { fileSize: 250 * 1024 * 1024 },
+  limits: { fileSize: 500 * 1024 * 1024, files: 30 },
 });
+
+function inferScriptFormat(originalName: string): string | null {
+  const lower = originalName.toLowerCase();
+  if (lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.fountain')) return 'txt';
+  if (lower.endsWith('.pdf')) return 'pdf';
+  if (lower.endsWith('.docx')) return 'docx';
+  if (lower.endsWith('.json')) return 'json';
+  return null;
+}
+
+function parsePositiveId(value: unknown): number | null {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  return num;
+}
+
+function streamFileWithRange(
+  req: express.Request,
+  res: express.Response,
+  filePath: string,
+  mimeType: string,
+  statSize: number,
+): void {
+  const range = req.headers.range;
+  if (range && range.startsWith('bytes=')) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const parsedStart = parts[0] ? parseInt(parts[0], 10) : 0;
+    const parsedEnd = parts[1] ? parseInt(parts[1], 10) : statSize - 1;
+    const start = Math.max(0, Number.isFinite(parsedStart) ? parsedStart : 0);
+    const end = Math.min(statSize - 1, Number.isFinite(parsedEnd) ? parsedEnd : statSize - 1);
+    if (start >= statSize || start > end) {
+      res.writeHead(416, { 'Content-Range': `bytes */${statSize}` });
+      res.end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${statSize}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': chunkSize,
+      'Content-Type': mimeType,
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, {
+      'Content-Length': statSize,
+      'Content-Type': mimeType,
+      'Accept-Ranges': 'bytes',
+    });
+    fs.createReadStream(filePath).pipe(res);
+  }
+}
 
 function inferMediaType(mimeType: string, originalName: string): 'video' | 'audio' | 'image' | null {
   const lower = originalName.toLowerCase();
@@ -164,9 +217,15 @@ async function verifyProjectOwner(projectId: number, userId: number) {
   return rows[0] ?? null;
 }
 
-// Health check
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'ai-creative-studio' });
+// Health check with live PostgreSQL database probe
+app.get('/api/health', async (_req, res) => {
+  try {
+    await db.execute(sql`SELECT 1`);
+    res.json({ ok: true, service: 'ai-creative-studio', database: 'connected' });
+  } catch (err) {
+    console.error('Database health check failed:', err);
+    res.status(503).json({ ok: false, service: 'ai-creative-studio', database: 'disconnected' });
+  }
 });
 
 // Auth & User Profile
@@ -564,7 +623,7 @@ app.get('/api/projects/:id/media', requireAuth, async (req: AuthRequest, res) =>
 app.post(
   '/api/projects/:id/media/upload',
   requireAuth,
-  uploadMiddleware.array('files', 20),
+  uploadMiddleware.array('files', 30),
   async (req: AuthRequest, res) => {
     try {
       const user = await resolveCurrentUser(req);
@@ -762,27 +821,7 @@ app.get('/api/media/:assetId/stream', requireAuth, async (req: AuthRequest, res)
     }
 
     const stat = await fsp.stat(asset.filePath);
-    const range = req.headers.range;
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
-      const chunkSize = end - start + 1;
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunkSize,
-        'Content-Type': asset.mimeType,
-      });
-      fs.createReadStream(asset.filePath, { start, end }).pipe(res);
-    } else {
-      res.writeHead(200, {
-        'Content-Length': stat.size,
-        'Content-Type': asset.mimeType,
-        'Accept-Ranges': 'bytes',
-      });
-      fs.createReadStream(asset.filePath).pipe(res);
-    }
+    streamFileWithRange(req, res, asset.filePath, asset.mimeType, stat.size);
   } catch (err) {
     console.error('Stream media error:', err);
     res.status(500).json({ error: 'Failed to stream media' });
@@ -1659,6 +1698,642 @@ app.post('/api/ai/tasks/:taskId/execute', requireAuth, async (req: AuthRequest, 
   }
 });
 
+// Unified Autonomous Multi-Agent Auto-Producer (Upload Media/Scripts + Instruction -> Full Execution + Optional Auto-Export)
+app.post(
+  '/api/projects/:id/ai/auto-produce',
+  requireAuth,
+  uploadMiddleware.array('files', 30),
+  async (req: AuthRequest, res) => {
+    const projectId = parsePositiveId(req.params.id);
+    if (!projectId) {
+      res.status(400).json({ error: 'Invalid project ID' });
+      return;
+    }
+
+    const emitStage = (
+      agent: string,
+      status: 'running' | 'completed' | 'skipped' | 'warning',
+      detail: string,
+      stepIndex: number,
+      totalSteps: number,
+    ) => {
+      broadcastEvent({
+        type: 'agent_pipeline_step',
+        projectId,
+        agent,
+        status,
+        detail,
+        stepIndex,
+        totalSteps,
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    try {
+      const user = await resolveCurrentUser(req);
+      const project = await verifyProjectOwner(projectId, user.id);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+
+      const rawInstruction =
+        typeof req.body.instruction === 'string' && req.body.instruction.trim()
+          ? req.body.instruction.trim()
+          : 'Automatically analyze all uploaded clips, synchronize multi-camera audio, cut silences, add smooth transitions and subtitles, check script continuity, balance audio, and render a polished final export.';
+      const autoExport = String(req.body.autoExport ?? 'true') !== 'false';
+      const preferredFormat: 'mp4' | 'webm' = req.body.format === 'webm' ? 'webm' : 'mp4';
+      const preferredResolution =
+        req.body.resolution === '4k' || req.body.resolution === '720p' ? req.body.resolution : '1080p';
+      const preferredAspectRatio =
+        req.body.aspectRatio === '9:16' || req.body.aspectRatio === '1:1' || req.body.aspectRatio === '16:9'
+          ? (req.body.aspectRatio as '16:9' | '9:16' | '1:1')
+          : undefined;
+      const folder =
+        typeof req.body.folder === 'string' && req.body.folder.trim()
+          ? req.body.folder.trim()
+          : 'Auto Producer';
+
+      const files = (req.files as Express.Multer.File[]) ?? [];
+      const logs: Array<{ timestamp: string; agent: string; status: string; detail: string }> = [];
+      const addLog = (agent: string, status: string, detail: string) => {
+        logs.push({ timestamp: new Date().toISOString(), agent, status, detail });
+      };
+
+      const TOTAL_STAGES = 7;
+
+      // Save user prompt in conversation history
+      await db.insert(aiConversations).values({
+        projectId,
+        userId: user.id,
+        role: 'user',
+        workspace: 'auto-producer',
+        content: files.length > 0 ? `[Attached ${files.length} file(s)] ${rawInstruction}` : rawInstruction,
+        agentUsed: 'User',
+      });
+
+      // Stage 1: Media Analysis Agent & Script Ingestion
+      emitStage(
+        'Media Analysis Agent',
+        'running',
+        files.length > 0
+          ? `Inspecting and persisting ${files.length} uploaded file(s) to PostgreSQL...`
+          : 'Inspecting existing project inventory in PostgreSQL...',
+        1,
+        TOTAL_STAGES,
+      );
+
+      let uploadedMediaCount = 0;
+      let uploadedScriptCount = 0;
+      const newlyUploadedNames: string[] = [];
+
+      for (const file of files) {
+        const mediaType = inferMediaType(file.mimetype, file.originalname);
+        const scriptFormat = inferScriptFormat(file.originalname);
+
+        if (mediaType) {
+          const probed = await probeMediaFile(file.path).catch(() => ({
+            durationSec: mediaType === 'image' ? 5 : 0,
+            width: 0,
+            height: 0,
+            fps: 30,
+            hasAudio: mediaType === 'audio',
+            audioChannels: mediaType === 'audio' ? 2 : 0,
+            sampleRate: 44100,
+          }));
+
+          const thumbPath = await generateThumbnail(
+            file.path,
+            mediaType,
+            `thumb_${projectId}_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`,
+          );
+
+          const { waveform } =
+            mediaType === 'audio' || probed.hasAudio
+              ? await extractAudioEnvelopeAndWaveform(file.path, 120)
+              : { waveform: [] };
+
+          const silences =
+            mediaType === 'audio' || probed.hasAudio
+              ? await detectSilenceSections(file.path)
+              : [];
+
+          let aiAnalysis: MediaAiAnalysis = {
+            summary: `${mediaType} file (${probed.durationSec}s)`,
+            visualTags: [mediaType],
+            scenes: [],
+            silenceSections: silences,
+            audioQuality: probed.hasAudio ? 'Standard audio' : 'No audio stream',
+            speakerSegments: [],
+          };
+          let transcript: MediaTranscriptSegment[] = [];
+
+          try {
+            const analyzed = await analyzeUploadedMediaWithGemini({
+              filePath: file.path,
+              mimeType: file.mimetype,
+              mediaType,
+              originalName: file.originalname,
+              durationSec: probed.durationSec || (mediaType === 'image' ? 5 : 0),
+              width: probed.width,
+              height: probed.height,
+              hasAudio: probed.hasAudio,
+              silenceSections: silences,
+            });
+            aiAnalysis = analyzed.aiAnalysis;
+            transcript = analyzed.transcript;
+          } catch (aiErr) {
+            console.warn('Auto-produce AI analysis warning:', aiErr);
+          }
+
+          await db.insert(mediaAssets).values({
+            projectId,
+            userId: user.id,
+            fileName: file.filename,
+            originalName: file.originalname,
+            folder,
+            mimeType: file.mimetype,
+            mediaType,
+            filePath: file.path,
+            thumbnailPath: thumbPath,
+            waveformJson: waveform,
+            fileSizeBytes: file.size,
+            durationSec: mediaType === 'image' ? 5 : probed.durationSec,
+            width: probed.width,
+            height: probed.height,
+            fps: probed.fps,
+            hasAudio: probed.hasAudio,
+            audioChannels: probed.audioChannels,
+            sampleRate: probed.sampleRate,
+            cameraLabel: '',
+            aiAnalysisJson: aiAnalysis,
+            transcriptJson: transcript,
+            status: 'ready',
+          });
+          uploadedMediaCount++;
+          newlyUploadedNames.push(file.originalname);
+        } else if (scriptFormat) {
+          try {
+            const parsedScript = await extractScriptText(file.path, file.originalname);
+            const rawText = parsedScript.text;
+            if (rawText.trim()) {
+              const epMatch = file.originalname.match(/ep(?:isode)?\s*(\d+)/i);
+              const episodeNumber = epMatch ? Number(epMatch[1]) : 1;
+              const title = path.basename(file.originalname, path.extname(file.originalname));
+              const [doc] = await db
+                .insert(scriptDocuments)
+                .values({
+                  projectId,
+                  userId: user.id,
+                  title,
+                  fileName: file.originalname,
+                  fileFormat: parsedScript.format || scriptFormat,
+                  episodeNumber,
+                  seasonNumber: 1,
+                  rawText,
+                  status: 'indexed',
+                  sceneCount: 0,
+                })
+                .returning();
+
+              const extractedScenes = await extractAndEmbedScriptScenes({
+                rawText,
+                episodeNumber,
+                title,
+              });
+
+              if (extractedScenes.length > 0) {
+                await db.insert(scriptScenes).values(
+                  extractedScenes.map((sc) => ({
+                    projectId,
+                    documentId: doc.id,
+                    episodeNumber: sc.episodeNumber,
+                    sceneNumber: sc.sceneNumber,
+                    heading: sc.heading,
+                    location: sc.location,
+                    timeOfDay: sc.timeOfDay,
+                    timelineMarker: sc.timelineMarker,
+                    charactersJson: sc.characters,
+                    propsJson: sc.props,
+                    dialogueText: sc.dialogueText,
+                    summary: sc.summary,
+                    rawContent: sc.rawContent,
+                    embeddingJson: sc.embedding,
+                  })),
+                );
+                await db
+                  .update(scriptDocuments)
+                  .set({ sceneCount: extractedScenes.length })
+                  .where(eq(scriptDocuments.id, doc.id));
+              }
+              uploadedScriptCount++;
+              newlyUploadedNames.push(file.originalname);
+            }
+          } catch (scrErr) {
+            console.warn('Auto-produce script parse warning:', scrErr);
+          } finally {
+            await fsp.unlink(file.path).catch(() => {});
+          }
+        } else {
+          await fsp.unlink(file.path).catch(() => {});
+        }
+      }
+
+      const [assetsRows, tlRows, sceneRows, issueRows] = await Promise.all([
+        db.select().from(mediaAssets).where(eq(mediaAssets.projectId, projectId)),
+        db.select().from(timelines).where(eq(timelines.projectId, projectId)).limit(1),
+        db.select().from(scriptScenes).where(eq(scriptScenes.projectId, projectId)),
+        db.select({ id: scriptContradictions.id }).from(scriptContradictions).where(eq(scriptContradictions.projectId, projectId)),
+      ]);
+
+      const typedAssets = assetsRows as unknown as MediaAsset[];
+      const analysisMsg = `Inventory ready: ${typedAssets.length} media asset(s) (${uploadedMediaCount} new), ${sceneRows.length} indexed script scene(s) (${uploadedScriptCount} new script doc(s)).`;
+      addLog('Media Analysis Agent', 'completed', analysisMsg);
+      emitStage('Media Analysis Agent', 'completed', analysisMsg, 1, TOTAL_STAGES);
+
+      if (typedAssets.length === 0 && sceneRows.length === 0) {
+        res.status(400).json({
+          error: 'No media clips or scripts found. Upload video, audio, image, or script files together with your instruction.',
+        });
+        return;
+      }
+
+      // Stage 2: Project Manager Agent — Orchestrate Plan
+      emitStage(
+        'Project Manager Agent',
+        'running',
+        'Coordinating specialized agents based on your prompt and uploaded files...',
+        2,
+        TOTAL_STAGES,
+      );
+
+      const baseTimeline: TimelineState = tlRows[0]
+        ? ({ ...defaultTimelineState(projectId), ...(tlRows[0].stateJson as object) } as TimelineState)
+        : defaultTimelineState(projectId);
+
+      let planSteps: EditingPlanStep[] = [];
+      let planSummary = 'Autonomous multi-agent production plan';
+      let orchestratorReply = '';
+
+      try {
+        const orchestrated = await orchestrateStudioInstruction({
+          instruction: rawInstruction,
+          workspace: 'auto-producer',
+          assets: typedAssets,
+          timeline: baseTimeline,
+          scriptScenesCount: sceneRows.length,
+          scriptContradictionsCount: issueRows.length,
+          conversationHistory: [],
+        });
+        planSteps = orchestrated.steps;
+        planSummary = orchestrated.planSummary || planSummary;
+        orchestratorReply = orchestrated.reply;
+      } catch (orchErr) {
+        console.warn('AI orchestrator fallback triggered:', orchErr);
+      }
+
+      if (planSteps.length === 0) {
+        planSteps = buildAutonomousStudioPlan({
+          instruction: rawInstruction,
+          assets: typedAssets,
+          scriptScenesCount: sceneRows.length,
+          aspectRatio: preferredAspectRatio || (project.aspectRatio as '16:9' | '9:16' | '1:1'),
+          resolution: preferredResolution,
+        });
+        orchestratorReply = `Connected ${planSteps.length} specialized agent steps automatically for "${project.name}".`;
+      }
+
+      // Ensure user explicit aspect ratio override is honored when selected
+      if (preferredAspectRatio && !planSteps.some((s) => s.action === 'set_aspect_ratio')) {
+        planSteps.push({
+          id: `ar_${crypto.randomUUID().slice(0, 6)}`,
+          agent: 'Project Manager Agent',
+          action: 'set_aspect_ratio',
+          description: `Set sequence framing to ${preferredAspectRatio}`,
+          parameters: { aspectRatio: preferredAspectRatio },
+        });
+      }
+
+      const [taskRecord] = await db
+        .insert(aiTasks)
+        .values({
+          projectId,
+          userId: user.id,
+          agentName: 'Project Manager Agent (Auto-Producer)',
+          workspace: 'auto-producer',
+          instruction: rawInstruction,
+          planJson: {
+            summary: planSummary,
+            requiresApproval: false,
+            steps: planSteps,
+          },
+          logsJson: logs,
+          status: 'running',
+        })
+        .returning();
+
+      addLog(
+        'Project Manager Agent',
+        'completed',
+        `Scheduled ${planSteps.length} connected agent operations across ${new Set(planSteps.map((s) => s.agent)).size} specialists.`,
+      );
+      emitStage(
+        'Project Manager Agent',
+        'completed',
+        `Dispatched ${planSteps.length} automated steps to specialist agents.`,
+        2,
+        TOTAL_STAGES,
+      );
+
+      // Stage 3: Audio Synchronization Agent
+      const syncOffsets = new Map<number, number>();
+      const existingSyncs = await db
+        .select()
+        .from(syncRecords)
+        .where(eq(syncRecords.projectId, projectId));
+      for (const s of existingSyncs) syncOffsets.set(s.targetAssetId, s.offsetSec);
+
+      const audioCapable = typedAssets.filter((a) => a.hasAudio || a.mediaType === 'audio');
+      if (planSteps.some((s) => s.action === 'sync_multicam') && audioCapable.length >= 2) {
+        emitStage(
+          'Audio Synchronization Agent',
+          'running',
+          `Cross-correlating waveforms across ${audioCapable.length} tracks...`,
+          3,
+          TOTAL_STAGES,
+        );
+        const ref = audioCapable.find((a) => a.mediaType === 'audio') || audioCapable[0];
+        await db.delete(syncRecords).where(eq(syncRecords.projectId, projectId));
+        for (const tgt of audioCapable) {
+          const { offsetSec, confidence } =
+            tgt.id === ref.id
+              ? { offsetSec: 0, confidence: 1 }
+              : await computeAudioSyncOffset(ref.filePath, tgt.filePath);
+          syncOffsets.set(tgt.id, offsetSec);
+          await db.insert(syncRecords).values({
+            projectId,
+            referenceAssetId: ref.id,
+            targetAssetId: tgt.id,
+            offsetSec,
+            confidence,
+            method: 'waveform_correlation',
+            isManualOverride: false,
+          });
+        }
+        const msg = `Synced ${audioCapable.length} tracks against reference "${ref.originalName}".`;
+        addLog('Audio Synchronization Agent', 'completed', msg);
+        emitStage('Audio Synchronization Agent', 'completed', msg, 3, TOTAL_STAGES);
+      } else {
+        emitStage(
+          'Audio Synchronization Agent',
+          'skipped',
+          'Single-camera or silent sequence; waveform alignment skipped.',
+          3,
+          TOTAL_STAGES,
+        );
+      }
+
+      // Stage 4: Multicam Editing Agent
+      let multicamSwitches = undefined;
+      if (planSteps.some((s) => s.action === 'multicam_auto_switch') && typedAssets.filter((a) => a.mediaType === 'video').length >= 2) {
+        emitStage(
+          'Multicam Editing Agent',
+          'running',
+          'Analyzing speaker turns and camera angles for natural cut sheet...',
+          4,
+          TOTAL_STAGES,
+        );
+        try {
+          const maxDur = typedAssets.reduce((m, a) => Math.max(m, a.durationSec || 10), 10);
+          multicamSwitches = await generateMulticamSwitchPlanWithGemini({
+            assets: typedAssets,
+            totalDurationSec: maxDur,
+            instruction: rawInstruction,
+          });
+          const msg = `Planned ${multicamSwitches.length} speaker-driven multicam switches.`;
+          addLog('Multicam Editing Agent', 'completed', msg);
+          emitStage('Multicam Editing Agent', 'completed', msg, 4, TOTAL_STAGES);
+        } catch (mcErr) {
+          console.warn('Multicam agent warning:', mcErr);
+          emitStage('Multicam Editing Agent', 'warning', 'Used base camera sequence after multicam fallback.', 4, TOTAL_STAGES);
+        }
+      } else {
+        emitStage('Multicam Editing Agent', 'skipped', 'Standard single-track edit active.', 4, TOTAL_STAGES);
+      }
+
+      // Stage 5: Video Editing, Audio Enhancement & Subtitle Agents
+      emitStage(
+        'Video Editing, Audio & Subtitle Agents',
+        'running',
+        'Assembling timeline, cutting silences, matching color, balancing audio, and burning captions...',
+        5,
+        TOTAL_STAGES,
+      );
+
+      const applied = applyEditingStepsToTimeline({
+        timeline: baseTimeline,
+        assets: typedAssets,
+        steps: planSteps,
+        syncOffsets,
+        multicamSwitches,
+      });
+
+      logs.push(...applied.logs);
+
+      if (tlRows[0]) {
+        await db
+          .update(timelines)
+          .set({
+            durationSec: applied.updatedTimeline.durationSec,
+            stateJson: applied.updatedTimeline as unknown as Record<string, unknown>,
+            version: applied.updatedTimeline.version,
+            updatedAt: new Date(),
+          })
+          .where(eq(timelines.id, tlRows[0].id));
+      } else {
+        await db.insert(timelines).values({
+          projectId,
+          name: applied.updatedTimeline.name,
+          durationSec: applied.updatedTimeline.durationSec,
+          playheadSec: 0,
+          zoomLevel: 1,
+          stateJson: applied.updatedTimeline as unknown as Record<string, unknown>,
+          version: applied.updatedTimeline.version,
+        });
+      }
+
+      const finalAspectRatio = preferredAspectRatio || applied.requestedAspectRatio || (project.aspectRatio as '16:9' | '9:16' | '1:1') || '16:9';
+      await db
+        .update(projects)
+        .set({ aspectRatio: finalAspectRatio, updatedAt: new Date() })
+        .where(eq(projects.id, projectId));
+
+      emitStage(
+        'Video Editing, Audio & Subtitle Agents',
+        'completed',
+        `Saved timeline v${applied.updatedTimeline.version} (${applied.updatedTimeline.clips.length} clips, ${applied.updatedTimeline.durationSec.toFixed(1)}s) to PostgreSQL.`,
+        5,
+        TOTAL_STAGES,
+      );
+
+      // Stage 6: Script Intelligence Agent
+      let contradictionsFound = 0;
+      if (sceneRows.length > 0 && (uploadedScriptCount > 0 || planSteps.some((s) => s.action === 'analyze_script_contradictions'))) {
+        emitStage(
+          'Script Intelligence Agent',
+          'running',
+          `Checking continuity across ${sceneRows.length} indexed script scenes...`,
+          6,
+          TOTAL_STAGES,
+        );
+        try {
+          const issues = await detectScriptContradictions(sceneRows as unknown as ScriptScene[]);
+          contradictionsFound = issues.length;
+          await db.delete(scriptContradictions).where(eq(scriptContradictions.projectId, projectId));
+          if (issues.length > 0) {
+            await db.insert(scriptContradictions).values(
+              issues.map((issue) => ({
+                projectId,
+                title: issue.title,
+                category: issue.category,
+                severity: issue.severity,
+                status: issue.status,
+                episodeRef: issue.episodeRef,
+                sceneRef: issue.sceneRef,
+                passagesJson: issue.passages,
+                explanation: issue.explanation,
+                evidence: issue.evidence,
+                suggestion: issue.suggestion,
+                confidence: issue.confidence,
+              })),
+            );
+          }
+          const msg = `Audited ${sceneRows.length} script scenes and saved ${issues.length} continuity finding(s).`;
+          addLog('Script Intelligence Agent', 'completed', msg);
+          emitStage('Script Intelligence Agent', 'completed', msg, 6, TOTAL_STAGES);
+        } catch (scrAuditErr) {
+          console.warn('Script audit warning:', scrAuditErr);
+          emitStage('Script Intelligence Agent', 'warning', 'Script indexing completed; contradiction check deferred.', 6, TOTAL_STAGES);
+        }
+      } else {
+        emitStage('Script Intelligence Agent', 'skipped', 'No script documents required continuity audit.', 6, TOTAL_STAGES);
+      }
+
+      // Stage 7: Quality Assurance & Export Agent
+      let exportJobRecord = null;
+      const shouldRender =
+        autoExport &&
+        applied.updatedTimeline.clips.some((c) => c.clipType === 'video' || c.clipType === 'image' || c.clipType === 'title');
+
+      if (shouldRender) {
+        emitStage(
+          'Export & Quality Assurance Agent',
+          'running',
+          `Queueing ${preferredResolution} ${finalAspectRatio} ${preferredFormat.toUpperCase()} FFmpeg render...`,
+          7,
+          TOTAL_STAGES,
+        );
+        const dims = resolveDimensions(preferredResolution, finalAspectRatio);
+        const [job] = await db
+          .insert(exportJobs)
+          .values({
+            projectId,
+            timelineId: tlRows[0]?.id ?? null,
+            userId: user.id,
+            title: `${project.name} Auto-Edit (${preferredResolution})`,
+            format: preferredFormat,
+            resolution: preferredResolution,
+            aspectRatio: finalAspectRatio,
+            width: dims.width,
+            height: dims.height,
+            fps: project.fps || 30,
+            audioCodec: 'aac',
+            quality: 'standard',
+            status: 'queued',
+            progress: 0,
+          })
+          .returning();
+        exportJobRecord = job;
+        void startRenderJob(job.id, projectId);
+        const msg = `Started FFmpeg render #${job.id} (${dims.width}×${dims.height} ${preferredFormat.toUpperCase()}) with automated QA verification.`;
+        addLog('Export Agent', 'completed', msg);
+        emitStage('Export & Quality Assurance Agent', 'completed', msg, 7, TOTAL_STAGES);
+      } else {
+        emitStage(
+          'Export & Quality Assurance Agent',
+          'completed',
+          'Timeline verified and saved to PostgreSQL (ready for manual export whenever you are).',
+          7,
+          TOTAL_STAGES,
+        );
+        addLog('Quality Assurance Agent', 'completed', 'Timeline verified and saved to PostgreSQL.');
+      }
+
+      const [completedTask] = await db
+        .update(aiTasks)
+        .set({
+          status: 'completed',
+          logsJson: logs,
+          resultJson: {
+            timelineVersion: applied.updatedTimeline.version,
+            clipCount: applied.updatedTimeline.clips.length,
+            uploadedMediaCount,
+            uploadedScriptCount,
+            contradictionsFound,
+            exportJobId: exportJobRecord?.id ?? null,
+          },
+          updatedAt: new Date(),
+        })
+        .where(eq(aiTasks.id, taskRecord.id))
+        .returning();
+
+      const finalSummary = [
+        orchestratorReply || 'Autonomous multi-agent production finished.',
+        newlyUploadedNames.length > 0 ? `Processed uploads: ${newlyUploadedNames.join(', ')}.` : '',
+        `Timeline saved (v${applied.updatedTimeline.version}, ${applied.updatedTimeline.clips.length} clips, ${applied.updatedTimeline.durationSec.toFixed(1)}s).`,
+        contradictionsFound > 0 ? `Flagged ${contradictionsFound} script continuity finding(s).` : '',
+        exportJobRecord ? `Rendering final ${preferredFormat.toUpperCase()} export (#${exportJobRecord.id}) now with live preview.` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const [assistantMsg] = await db
+        .insert(aiConversations)
+        .values({
+          projectId,
+          userId: user.id,
+          role: 'assistant',
+          workspace: 'auto-producer',
+          content: finalSummary,
+          agentUsed: 'Multi-Agent Auto-Producer',
+          planId: completedTask.id,
+          metadataJson: {
+            autoProduced: true,
+            exportJobId: exportJobRecord?.id ?? null,
+            contradictionsFound,
+          },
+        })
+        .returning();
+
+      broadcastEvent({ type: 'task_completed', projectId, taskId: completedTask.id });
+
+      res.status(201).json({
+        message: assistantMsg,
+        task: completedTask,
+        timeline: applied.updatedTimeline,
+        exportJob: exportJobRecord,
+        contradictionsFound,
+        uploadedMediaCount,
+        uploadedScriptCount,
+      });
+    } catch (err) {
+      console.error('Auto-produce pipeline error:', err);
+      const msg = err instanceof Error ? err.message : 'Autonomous AI production failed';
+      res.status(500).json({ error: msg });
+    }
+  },
+);
+
 // Exports & Rendering Routes
 app.get('/api/exports', requireAuth, async (req: AuthRequest, res) => {
   try {
@@ -1901,10 +2576,41 @@ app.post('/api/exports/:jobId/retry', requireAuth, async (req: AuthRequest, res)
   }
 });
 
+app.get('/api/exports/:jobId/stream', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveCurrentUser(req);
+    const jobId = parsePositiveId(req.params.jobId);
+    if (!jobId) {
+      res.status(400).json({ error: 'Invalid export job ID' });
+      return;
+    }
+    const rows = await db
+      .select()
+      .from(exportJobs)
+      .where(and(eq(exportJobs.id, jobId), eq(exportJobs.userId, user.id)))
+      .limit(1);
+    const job = rows[0];
+    if (!job || job.status !== 'completed' || !job.outputPath || !fs.existsSync(job.outputPath)) {
+      res.status(404).json({ error: 'Rendered export file not found' });
+      return;
+    }
+    const stat = await fsp.stat(job.outputPath);
+    const mimeType = job.format === 'webm' ? 'video/webm' : 'video/mp4';
+    streamFileWithRange(req, res, job.outputPath, mimeType, stat.size);
+  } catch (err) {
+    console.error('Stream export error:', err);
+    res.status(500).json({ error: 'Failed to stream rendered video' });
+  }
+});
+
 app.get('/api/exports/:jobId/download', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveCurrentUser(req);
-    const jobId = Number(req.params.jobId);
+    const jobId = parsePositiveId(req.params.jobId);
+    if (!jobId) {
+      res.status(400).json({ error: 'Invalid export job ID' });
+      return;
+    }
     const rows = await db
       .select()
       .from(exportJobs)
@@ -1924,9 +2630,35 @@ app.get('/api/exports/:jobId/download', requireAuth, async (req: AuthRequest, re
   }
 });
 
+// JSON error handler for Multer and API upload errors
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err instanceof multer.MulterError) {
+    const message =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'One of the files exceeds the 500 MB upload limit.'
+        : err.code === 'LIMIT_FILE_COUNT'
+          ? 'Too many files uploaded at once (maximum 30 files per batch).'
+          : `Upload error: ${err.message}`;
+    res.status(400).json({ error: message });
+    return;
+  }
+  if (err instanceof Error && res.headersSent === false) {
+    res.status(500).json({ error: err.message });
+    return;
+  }
+  next(err);
+});
+
 // Vite dev middleware or static dist serving
 async function startServer() {
   await ensureStorageDirs();
+
+  try {
+    await db.execute(sql`SELECT 1`);
+    console.log('PostgreSQL Cloud SQL database connected successfully.');
+  } catch (dbErr) {
+    console.error('Database startup check failed:', dbErr);
+  }
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
