@@ -45,15 +45,19 @@ function parseFrameRate(rateStr?: string): number {
 }
 
 export async function probeMediaFile(filePath: string): Promise<ProbedMediaMetadata> {
-  const { stdout } = await execFileAsync('ffprobe', [
-    '-v',
-    'quiet',
-    '-print_format',
-    'json',
-    '-show_format',
-    '-show_streams',
-    filePath,
-  ]);
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ],
+    { timeout: 15000, maxBuffer: 10 * 1024 * 1024 },
+  );
 
   const data = JSON.parse(stdout) as {
     format?: { duration?: string };
@@ -163,6 +167,8 @@ export async function extractAudioEnvelopeAndWaveform(
         'error',
         '-i',
         filePath,
+        '-t',
+        '600',
         '-vn',
         '-ac',
         '1',
@@ -172,7 +178,7 @@ export async function extractAudioEnvelopeAndWaveform(
         's16le',
         'pipe:1',
       ],
-      { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 },
+      { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, timeout: 30000 },
     );
 
     const buf = stdout as unknown as Buffer;
@@ -225,15 +231,21 @@ export async function detectSilenceSections(
   filePath: string,
 ): Promise<Array<{ startSec: number; endSec: number }>> {
   try {
-    const { stderr } = await execFileAsync('ffmpeg', [
-      '-i',
-      filePath,
-      '-af',
-      'silencedetect=noise=-35dB:d=0.6',
-      '-f',
-      'null',
-      '-',
-    ]);
+    const { stderr } = await execFileAsync(
+      'ffmpeg',
+      [
+        '-i',
+        filePath,
+        '-t',
+        '600',
+        '-af',
+        'silencedetect=noise=-35dB:d=0.6',
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeout: 30000, maxBuffer: 10 * 1024 * 1024 },
+    );
 
     const lines = stderr.split('\n');
     const silences: Array<{ startSec: number; endSec: number }> = [];
@@ -330,21 +342,25 @@ export async function extractAudioSnippetBase64(
   await ensureStorageDirs();
   const outPath = path.join(TEMP_DIR, `audio_extract_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
   try {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      filePath,
-      '-t',
-      String(maxSeconds),
-      '-vn',
-      '-ac',
-      '1',
-      '-ar',
-      '16000',
-      '-b:a',
-      '48k',
-      outPath,
-    ]);
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-i',
+        filePath,
+        '-t',
+        String(maxSeconds),
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        '16000',
+        '-b:a',
+        '48k',
+        outPath,
+      ],
+      { timeout: 25000 },
+    );
     const buf = await fs.readFile(outPath);
     return { base64: buf.toString('base64'), mimeType: 'audio/mp3' };
   } catch {
@@ -361,20 +377,24 @@ export async function extractVideoKeyframeBase64(
   await ensureStorageDirs();
   const outPath = path.join(TEMP_DIR, `frame_${Date.now()}_${Math.random().toString(36).slice(2)}.jpg`);
   try {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-ss',
-      String(atSec),
-      '-i',
-      filePath,
-      '-vframes',
-      '1',
-      '-vf',
-      'scale=640:-2',
-      '-q:v',
-      '4',
-      outPath,
-    ]);
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-ss',
+        String(atSec),
+        '-i',
+        filePath,
+        '-vframes',
+        '1',
+        '-vf',
+        'scale=640:-2',
+        '-q:v',
+        '4',
+        outPath,
+      ],
+      { timeout: 15000 },
+    );
     const buf = await fs.readFile(outPath);
     return { base64: buf.toString('base64'), mimeType: 'image/jpeg' };
   } catch {

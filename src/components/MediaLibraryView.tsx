@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MediaAsset } from '../types/studio.ts';
+import { getAuthToken } from '../lib/firebase.ts';
 import { formatBytes, formatDurationShort, mediaStreamUrl, mediaThumbUrl } from '../utils/format.ts';
 
 interface UploadQueueItem {
@@ -64,6 +65,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     setEditFolder(asset.folder || 'Root');
     setEditSummary(asset.aiAnalysisJson?.summary || '');
   };
+
+  React.useEffect(() => {
+    if (selectedAsset) {
+      setEditCamLabel(selectedAsset.cameraLabel || '');
+      setEditFolder(selectedAsset.folder || 'Root');
+      setEditSummary(selectedAsset.aiAnalysisJson?.summary || '');
+    }
+  }, [selectedAsset?.id]);
 
   const folders = ['All', ...Array.from(new Set(assets.map((a) => a.folder || 'Root')))];
   const filteredAssets = assets.filter((a) => {
@@ -164,8 +173,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       );
     };
 
+    let freshToken = token;
+    try {
+      freshToken = await getAuthToken();
+    } catch {
+      freshToken = token;
+    }
+
     xhr.open('POST', `/api/projects/${projectId}/media/upload`);
-    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    if (freshToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${freshToken}`);
+    }
     xhr.send(formData);
   };
 
@@ -246,11 +264,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       <div
         onDragOver={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           setDragActive(true);
         }}
-        onDragLeave={() => setDragActive(false)}
+        onDragLeave={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragActive(false);
+        }}
         onDrop={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           setDragActive(false);
           if (e.dataTransfer.files?.length) startUpload(e.dataTransfer.files);
         }}
@@ -466,14 +490,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 </button>
               </div>
 
-              {/* Live Preview Player */}
+              {/* Live Preview Player (inline — never hijacks mobile fullscreen) */}
               <div className="rounded-lg overflow-hidden bg-[#0B0D11] border border-[#1E2330]">
                 {selectedAsset.mediaType === 'video' ? (
                   <video
                     key={selectedAsset.id}
                     src={mediaStreamUrl(selectedAsset.id, token)}
                     controls
-                    className="w-full max-h-52 object-contain"
+                    playsInline
+                    preload="metadata"
+                    className="w-full max-h-56 object-contain"
                   />
                 ) : selectedAsset.mediaType === 'audio' ? (
                   <div className="p-4">
@@ -481,6 +507,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       key={selectedAsset.id}
                       src={mediaStreamUrl(selectedAsset.id, token)}
                       controls
+                      preload="metadata"
                       className="w-full"
                     />
                   </div>
@@ -489,7 +516,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                     src={mediaStreamUrl(selectedAsset.id, token)}
                     alt={selectedAsset.originalName}
                     referrerPolicy="no-referrer"
-                    className="w-full max-h-52 object-contain"
+                    className="w-full max-h-56 object-contain"
                   />
                 )}
               </div>
@@ -500,7 +527,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   <label className="block text-xs text-[#94A3B8] mb-1">Camera / Mic Label</label>
                   <input
                     type="text"
-                    value={editCamLabel || selectedAsset.cameraLabel}
+                    value={editCamLabel}
                     onChange={(e) => setEditCamLabel(e.target.value)}
                     placeholder="Cam A / Ext Mic"
                     className="w-full px-3 py-1.5 rounded-lg bg-[#0B0D11] border border-[#232836] text-xs text-[#E6EAF0] focus:outline-none focus:border-amber-500"
@@ -510,7 +537,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   <label className="block text-xs text-[#94A3B8] mb-1">Folder</label>
                   <input
                     type="text"
-                    value={editFolder || selectedAsset.folder}
+                    value={editFolder}
                     onChange={(e) => setEditFolder(e.target.value)}
                     className="w-full px-3 py-1.5 rounded-lg bg-[#0B0D11] border border-[#232836] text-xs text-[#E6EAF0] focus:outline-none focus:border-amber-500"
                   />
@@ -521,7 +548,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 <label className="block text-xs text-[#94A3B8] mb-1">AI Media Summary</label>
                 <textarea
                   rows={2}
-                  value={editSummary || selectedAsset.aiAnalysisJson?.summary || ''}
+                  value={editSummary}
                   onChange={(e) => setEditSummary(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg bg-[#0B0D11] border border-[#232836] text-xs text-[#E6EAF0] focus:outline-none focus:border-amber-500"
                 />

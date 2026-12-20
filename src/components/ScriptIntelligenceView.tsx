@@ -17,6 +17,7 @@ import type {
   ScriptDocument,
   ScriptScene,
 } from '../types/studio.ts';
+import { getAuthToken } from '../lib/firebase.ts';
 
 interface ScriptIntelligenceViewProps {
   projectId: number;
@@ -119,9 +120,10 @@ export const ScriptIntelligenceView: React.FC<ScriptIntelligenceViewProps> = ({
       formData.append('seasonNumber', String(seasonInput));
       Array.from(files).forEach((f) => formData.append('files', f));
 
+      const freshToken = await getAuthToken().catch(() => token);
       const res = await fetch(`/api/projects/${projectId}/scripts/upload`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${freshToken}` },
         body: formData,
       });
       const data = (await res.json()) as { error?: string };

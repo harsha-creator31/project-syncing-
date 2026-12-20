@@ -25,6 +25,7 @@ import {
 } from './lib/firebase.ts';
 import type {
   AiConversationMessage,
+  AiEditingSession,
   AiTaskRecord,
   ExportJobRecord,
   MediaAsset,
@@ -51,21 +52,31 @@ import {
 } from './components/AiStudioAssistantView.tsx';
 import {
   ExportsView,
-  ProjectsView,
   SettingsView,
 } from './components/ExportsAndProjectsView.tsx';
+import { ProjectManagerEntryView } from './components/ProjectManagerEntryView.tsx';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'projects', label: 'Project Manager', icon: FolderKanban },
   { id: 'dashboard', label: 'Dashboard', icon: Home },
+  { id: 'media-library', label: 'Media Library', icon: Clapperboard },
+  { id: 'ai-editor', label: 'AI Auto Editor', icon: Wand2 },
   { id: 'video-studio', label: 'Video Studio', icon: Film },
   { id: 'multicam', label: 'Multicam Editor', icon: Layers },
-  { id: 'ai-editor', label: 'AI Auto Editor', icon: Wand2 },
   { id: 'script-intel', label: 'Script Intelligence', icon: FileSearch },
-  { id: 'media-library', label: 'Media Library', icon: Clapperboard },
-  { id: 'projects', label: 'Projects', icon: FolderKanban },
   { id: 'ai-assistant', label: 'AI Assistant', icon: Bot },
   { id: 'exports', label: 'Export History', icon: Download },
   { id: 'settings', label: 'Account & Settings', icon: Settings },
+];
+
+const DAVINCI_DOCK_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'projects', label: 'Projects', icon: FolderKanban },
+  { id: 'media-library', label: 'Media', icon: Clapperboard },
+  { id: 'ai-editor', label: 'Auto AI', icon: Wand2 },
+  { id: 'video-studio', label: 'Edit', icon: Film },
+  { id: 'multicam', label: 'Multicam', icon: Layers },
+  { id: 'script-intel', label: 'Scripts', icon: FileSearch },
+  { id: 'exports', label: 'Deliver', icon: Download },
 ];
 
 export default function App() {
@@ -78,10 +89,12 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<NavTab>(() => {
     const hash = typeof window !== 'undefined' ? window.location.hash.replace('#', '') : '';
-    return NAV_ITEMS.some((i) => i.id === hash) ? (hash as NavTab) : 'dashboard';
+    return NAV_ITEMS.some((i) => i.id === hash) ? (hash as NavTab) : 'projects';
   });
   const [tabHistory, setTabHistory] = useState<NavTab[]>([]);
+  const tabHistoryRef = useRef<NavTab[]>([]);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [dbConnected, setDbConnected] = useState(false);
 
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
@@ -97,6 +110,7 @@ export default function App() {
   const [scriptScenes, setScriptScenes] = useState<ScriptScene[]>([]);
   const [contradictions, setContradictions] = useState<ScriptContradiction[]>([]);
   const [aiMessages, setAiMessages] = useState<AiConversationMessage[]>([]);
+  const [aiSessions, setAiSessions] = useState<AiEditingSession[]>([]);
   const [aiTasks, setAiTasks] = useState<AiTaskRecord[]>([]);
   const [pipelineStages, setPipelineStages] = useState<PipelineStageEvent[]>([]);
   const [exportsList, setExportsList] = useState<ExportJobRecord[]>([]);
@@ -106,7 +120,41 @@ export default function App() {
   const autosaveTimerRef = useRef<number | null>(null);
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
-  // Navigate with browser history support so phone/browser Back button works smoothly
+  useEffect(() => {
+    tabHistoryRef.current = tabHistory;
+  }, [tabHistory]);
+
+  // Global drag-and-drop safety guard: never let the browser navigate full-screen
+  // to a dropped local file if the user misses an upload dropzone by a few pixels.
+  useEffect(() => {
+    const preventNavigation = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('dragover', preventNavigation, false);
+    window.addEventListener('drop', preventNavigation, false);
+    return () => {
+      window.removeEventListener('dragover', preventNavigation, false);
+      window.removeEventListener('drop', preventNavigation, false);
+    };
+  }, []);
+
+  // Probe PostgreSQL health so the DaVinci Project Manager shows live DB status
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((d: { ok?: boolean; database?: string }) => {
+        if (active) setDbConnected(Boolean(d.ok && d.database === 'connected'));
+      })
+      .catch(() => {
+        if (active) setDbConnected(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [fbUser]);
+
+  // Navigate with browser history support so phone/browser Back button stays inside the app
   const navigateTo = useCallback((nextTab: NavTab, options?: { replace?: boolean }) => {
     setMobileNavOpen(false);
     setActiveTab((prev) => {
@@ -114,13 +162,13 @@ export default function App() {
       if (!options?.replace) {
         setTabHistory((h) => [...h.slice(-19), prev]);
         try {
-          window.history.pushState({ tab: nextTab }, '', `#${nextTab}`);
+          window.history.pushState({ appGuard: true, tab: nextTab }, '', `#${nextTab}`);
         } catch {
           // ignore restricted history environments
         }
       } else {
         try {
-          window.history.replaceState({ tab: nextTab }, '', `#${nextTab}`);
+          window.history.replaceState({ appGuard: true, tab: nextTab }, '', `#${nextTab}`);
         } catch {
           // ignore
         }
@@ -136,15 +184,15 @@ export default function App() {
         const target = prev[prev.length - 1];
         setActiveTab(target);
         try {
-          window.history.replaceState({ tab: target }, '', `#${target}`);
+          window.history.pushState({ appGuard: true, tab: target }, '', `#${target}`);
         } catch {
           // ignore
         }
         return prev.slice(0, -1);
       }
-      setActiveTab('dashboard');
+      setActiveTab('projects');
       try {
-        window.history.replaceState({ tab: 'dashboard' }, '', '#dashboard');
+        window.history.pushState({ appGuard: true, tab: 'projects' }, '', '#projects');
       } catch {
         // ignore
       }
@@ -152,22 +200,46 @@ export default function App() {
     });
   }, []);
 
-  // Listen to browser/mobile Back & Forward buttons
+  // Persistent SPA history sentinel: pressing Back on phone/browser steps back inside
+  // the app or returns to Project Manager instead of closing the website.
   useEffect(() => {
     try {
-      window.history.replaceState({ tab: activeTab }, '', `#${activeTab}`);
+      window.history.replaceState({ appRoot: true, tab: 'projects' }, '', '#projects');
+      window.history.pushState({ appGuard: true, tab: activeTab }, '', `#${activeTab}`);
     } catch {
       // ignore
     }
     const handlePopState = (ev: PopStateEvent) => {
-      const stateTab = (ev.state as { tab?: string } | null)?.tab;
-      const hashTab = window.location.hash.replace('#', '');
-      const candidate = stateTab || hashTab || 'dashboard';
+      const state = ev.state as { appRoot?: boolean; appGuard?: boolean; tab?: string } | null;
+      if (state?.appRoot || !state) {
+        const prevHist = tabHistoryRef.current;
+        if (prevHist.length > 0) {
+          const target = prevHist[prevHist.length - 1];
+          setTabHistory(prevHist.slice(0, -1));
+          setActiveTab(target);
+          setMobileNavOpen(false);
+          try {
+            window.history.pushState({ appGuard: true, tab: target }, '', `#${target}`);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        setActiveTab('projects');
+        setMobileNavOpen(false);
+        try {
+          window.history.pushState({ appGuard: true, tab: 'projects' }, '', '#projects');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      const candidate = state.tab || window.location.hash.replace('#', '') || 'projects';
       if (NAV_ITEMS.some((i) => i.id === candidate)) {
         setActiveTab(candidate as NavTab);
         setMobileNavOpen(false);
       } else {
-        setActiveTab('dashboard');
+        setActiveTab('projects');
       }
     };
     window.addEventListener('popstate', handlePopState);
@@ -220,8 +292,12 @@ export default function App() {
   const loadProjects = useCallback(async () => {
     if (!fbUser) return;
     const res = await authFetch('/api/projects');
-    if (!res.ok) return;
-    const data = (await res.json()) as { projects: ProjectRecord[] };
+    if (!res.ok) {
+      setDbConnected(false);
+      return;
+    }
+    const data = (await res.json()) as { projects: ProjectRecord[]; database?: string };
+    if (data.database === 'postgresql-connected') setDbConnected(true);
     let list = data.projects;
     if (list.length === 0) {
       const createdRes = await authFetch('/api/projects', {
@@ -277,9 +353,11 @@ export default function App() {
       if (aiRes.ok) {
         const d = (await aiRes.json()) as {
           messages: AiConversationMessage[];
+          sessions?: AiEditingSession[];
           tasks: AiTaskRecord[];
         };
         setAiMessages(d.messages);
+        setAiSessions(d.sessions ?? []);
         setAiTasks(d.tasks);
       }
       if (expRes.ok) {
@@ -305,9 +383,14 @@ export default function App() {
   // WebSocket live export progress & multi-agent pipeline listener
   useEffect(() => {
     if (!fbUser) return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-    ws.onmessage = (ev) => {
+    let ws: WebSocket | null = null;
+    try {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      ws.onerror = () => {
+        // HTTP polling fallback handles live updates smoothly if WS drops
+      };
+      ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data as string) as {
           type: string;
@@ -341,6 +424,12 @@ export default function App() {
           });
         }
         if (
+          (msg.type === 'task_completed' || msg.type === 'task_failed') &&
+          msg.projectId === activeProjectId
+        ) {
+          void Promise.all([loadProjectData(activeProjectId), loadProjects()]);
+        }
+        if (
           (msg.type === 'export_progress' ||
             msg.type === 'export_completed' ||
             msg.type === 'export_failed') &&
@@ -370,9 +459,18 @@ export default function App() {
       } catch {
         // ignore malformed ws message
       }
+      };
+    } catch {
+      // WebSocket unavailable; HTTP polling fallback keeps UI live
+    }
+    return () => {
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
     };
-    return () => ws.close();
-  }, [fbUser, activeProjectId]);
+  }, [fbUser, activeProjectId, loadProjectData, loadProjects]);
 
   const persistTimeline = useCallback(
     async (tl: TimelineState) => {
@@ -473,15 +571,18 @@ export default function App() {
     navigateTo('video-studio');
   };
 
-  const handleLoadStarterKit = async () => {
-    if (!activeProjectId) return;
+  const handleLoadStarterKit = async (projectIdOverride?: number) => {
+    const targetId = projectIdOverride ?? activeProjectId;
+    if (!targetId) return;
+    setActiveProjectId(targetId);
     setStarterLoading(true);
     try {
-      const res = await authFetch(`/api/projects/${activeProjectId}/starter-kit`, {
+      const res = await authFetch(`/api/projects/${targetId}/starter-kit`, {
         method: 'POST',
       });
       if (res.ok) {
-        await loadProjectData(activeProjectId);
+        await Promise.all([loadProjectData(targetId), loadProjects()]);
+        if (projectIdOverride) navigateTo('ai-editor');
       } else {
         const d = (await res.json().catch(() => ({}))) as { error?: string };
         setDataError(d.error || 'Failed to generate starter studio kit');
@@ -645,19 +746,19 @@ export default function App() {
       </aside>
 
       {/* Mobile Top Bar with Back Button */}
-      <header className="lg:hidden sticky top-0 z-40 h-14 px-3 bg-[#0E1117] border-b border-[#1E2330] flex items-center justify-between gap-2">
+      <header className="lg:hidden sticky top-0 z-40 h-14 px-3 bg-[#141519] border-b border-[#2A2D35] flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
-          {activeTab !== 'dashboard' && (
+          {activeTab !== 'projects' && (
             <button
               onClick={goBack}
-              className="p-2 rounded-lg bg-[#161A23] text-[#E6EAF0] hover:text-amber-300 cursor-pointer shrink-0"
+              className="p-2 rounded-lg bg-[#1C1E24] text-[#E6EAF0] hover:text-amber-300 cursor-pointer shrink-0"
               aria-label="Go back"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
           )}
           <button
-            onClick={() => navigateTo('dashboard')}
+            onClick={() => navigateTo('projects')}
             className="font-display font-semibold text-sm text-[#F1F5F9] whitespace-nowrap truncate cursor-pointer"
           >
             AI Creative Studio
@@ -706,28 +807,29 @@ export default function App() {
       )}
 
       {/* Main Content Viewport */}
-      <main className="flex-1 lg:pl-60 min-w-0 pb-20 lg:pb-0">
+      <main className="flex-1 lg:pl-60 min-w-0 pb-20">
         <div className="p-4 sm:p-6 max-w-[1600px] mx-auto space-y-4">
-          {/* Consistent Back / Home bar on every sub-page */}
-          {activeTab !== 'dashboard' && (
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1E2330]">
+          {/* Consistent Back / Projects bar on every workspace sub-page */}
+          {activeTab !== 'projects' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#23262E]">
               <div className="flex items-center gap-2">
                 <button
                   onClick={goBack}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161A23] hover:bg-[#1F2533] border border-[#262C3B] text-xs font-medium text-[#E6EAF0] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1C1E24] hover:bg-[#252830] border border-[#2F333E] text-xs font-medium text-[#E6EAF0] cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5 text-amber-400" />
                   Back
                 </button>
                 <button
-                  onClick={() => navigateTo('dashboard')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#11141B] hover:bg-[#191E29] border border-[#232836] text-xs text-[#94A3B8] hover:text-[#F1F5F9] cursor-pointer"
+                  onClick={() => navigateTo('projects')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#141519] hover:bg-[#1C1E24] border border-[#262932] text-xs text-[#9AA2B1] hover:text-[#F1F5F9] cursor-pointer"
                 >
-                  <Home className="w-3.5 h-3.5" />
-                  Home
+                  <FolderKanban className="w-3.5 h-3.5" />
+                  Projects
                 </button>
               </div>
-              <span className="text-xs text-[#64748B]">
+              <span className="text-xs text-[#7B8291]">
+                {activeProject ? `${activeProject.name} · ` : ''}
                 {NAV_ITEMS.find((i) => i.id === activeTab)?.label}
               </span>
             </div>
@@ -778,6 +880,7 @@ export default function App() {
                   const d = (await res.json()) as { assets: MediaAsset[] };
                   setAssets(d.assets);
                 }
+                void loadProjects();
               }}
               onAddClipToTimeline={handleAddAssetToTimeline}
               authFetch={authFetch}
@@ -841,15 +944,31 @@ export default function App() {
               assets={assets}
               exportsList={exportsList}
               messages={aiMessages}
+              sessions={aiSessions}
               tasks={aiTasks}
               pipelineStages={pipelineStages}
               authFetch={authFetch}
               onRefreshAi={async () => {
-                await loadProjectData(activeProjectId);
+                await Promise.all([loadProjectData(activeProjectId), loadProjects()]);
+              }}
+              onDeleteSession={async (sessionId) => {
+                const res = await authFetch(
+                  `/api/projects/${activeProjectId}/ai/sessions/${encodeURIComponent(sessionId)}`,
+                  { method: 'DELETE' },
+                );
+                if (res.ok) {
+                  await loadProjectData(activeProjectId);
+                }
               }}
               onTimelineExecuted={(tl) => setTimeline(tl)}
+              onRestoreTimeline={async (snapshot) => {
+                setTimeline(snapshot);
+                await persistTimeline(snapshot);
+                await loadProjects();
+              }}
               onExportQueued={(job) => {
                 setExportsList((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+                void loadProjects();
               }}
               onDownloadExport={handleDownloadExport}
               onClearPipeline={() => setPipelineStages([])}
@@ -878,20 +997,45 @@ export default function App() {
                   setScriptScenes(d.scenes);
                   setContradictions(d.contradictions);
                 }
+                void loadProjects();
               }}
             />
           )}
 
           {activeTab === 'projects' && (
-            <ProjectsView
+            <ProjectManagerEntryView
               projects={projects}
               activeProjectId={activeProjectId}
+              token={idToken}
+              dbConnected={dbConnected}
               onSelectProject={(id) => setActiveProjectId(id)}
-              onNavigate={(tab) => navigateTo(tab)}
+              onOpenProject={(id, targetTab) => {
+                setActiveProjectId(id);
+                navigateTo(targetTab);
+              }}
               onCreateProject={async (payload) => {
                 const res = await authFetch('/api/projects', {
                   method: 'POST',
                   body: JSON.stringify(payload),
+                });
+                if (!res.ok) {
+                  const err = (await res.json().catch(() => ({}))) as { error?: string };
+                  throw new Error(err.error || 'Failed to create project');
+                }
+                const d = (await res.json()) as { project: ProjectRecord };
+                await loadProjects();
+                setActiveProjectId(d.project.id);
+              }}
+              onRenameProject={async (id, name) => {
+                const res = await authFetch(`/api/projects/${id}`, {
+                  method: 'PUT',
+                  body: JSON.stringify({ name }),
+                });
+                if (res.ok) await loadProjects();
+              }}
+              onDuplicateProject={async (id) => {
+                const res = await authFetch(`/api/projects/${id}/duplicate`, {
+                  method: 'POST',
                 });
                 if (res.ok) {
                   const d = (await res.json()) as { project: ProjectRecord };
@@ -903,6 +1047,7 @@ export default function App() {
                 await authFetch(`/api/projects/${id}`, { method: 'DELETE' });
                 await loadProjects();
               }}
+              onLoadStarterKitForProject={handleLoadStarterKit}
             />
           )}
 
@@ -919,6 +1064,7 @@ export default function App() {
                   const d = (await res.json()) as { exports: ExportJobRecord[] };
                   setExportsList(d.exports);
                 }
+                void loadProjects();
               }}
               onDownloadExport={handleDownloadExport}
             />
@@ -938,36 +1084,52 @@ export default function App() {
                 }
               }}
               onSignOut={() => void logOut()}
+              onDeleteAccount={async () => {
+                const res = await authFetch('/api/auth/account', { method: 'DELETE' });
+                if (!res.ok) {
+                  const err = (await res.json().catch(() => ({}))) as { error?: string };
+                  throw new Error(err.error || 'Could not delete account data');
+                }
+                setProjects([]);
+                setActiveProjectId(null);
+                setAssets([]);
+                setTimeline(null);
+                setScriptDocs([]);
+                setScriptScenes([]);
+                setContradictions([]);
+                setAiMessages([]);
+                setAiSessions([]);
+                setAiTasks([]);
+                setExportsList([]);
+                setStudioUser(null);
+                await logOut();
+              }}
             />
           )}
         </div>
       </main>
 
-      {/* Mobile Bottom Quick Navigation Bar */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-40 h-16 bg-[#0E1117]/95 backdrop-blur border-t border-[#1E2330] grid grid-cols-5">
-        {(
-          [
-            { id: 'dashboard', label: 'Home', icon: Home },
-            { id: 'ai-editor', label: 'Auto AI', icon: Wand2 },
-            { id: 'video-studio', label: 'Studio', icon: Film },
-            { id: 'script-intel', label: 'Scripts', icon: FileSearch },
-            { id: 'exports', label: 'Exports', icon: Download },
-          ] as Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }>
-        ).map(({ id, label, icon: Icon }) => {
-          const active = activeTab === id;
-          return (
-            <button
-              key={id}
-              onClick={() => navigateTo(id)}
-              className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium cursor-pointer ${
-                active ? 'text-amber-400' : 'text-[#94A3B8]'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{label}</span>
-            </button>
-          );
-        })}
+      {/* DaVinci Resolve–style Bottom Page Switcher Dock (Desktop + Mobile) */}
+      <nav className="fixed bottom-0 inset-x-0 lg:left-60 z-40 h-14 bg-[#141519]/95 backdrop-blur border-t border-[#2A2D35] flex items-center justify-center px-1 sm:px-4">
+        <div className="flex items-center justify-between sm:justify-center gap-0.5 sm:gap-1.5 w-full max-w-3xl">
+          {DAVINCI_DOCK_ITEMS.map(({ id, label, icon: Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                onClick={() => navigateTo(id)}
+                className={`flex-1 sm:flex-none flex flex-col items-center justify-center gap-0.5 px-1.5 sm:px-4 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  active
+                    ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                    : 'text-[#8E95A4] hover:text-[#F1F5F9] hover:bg-[#1E2027] border border-transparent'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
       </nav>
     </div>
   );

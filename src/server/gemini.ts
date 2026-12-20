@@ -18,6 +18,7 @@ import {
   extractVideoKeyframeBase64,
 } from './mediaEngine.ts';
 import { cosineSimilarity } from './scriptParser.ts';
+import { retrieveHybridRagContext } from './rag.ts';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -341,6 +342,7 @@ export async function orchestrateStudioInstruction(params: {
   scriptScenesCount: number;
   scriptContradictionsCount: number;
   conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>;
+  ragContext?: string;
 }): Promise<{
   intent: 'answer' | 'plan';
   selectedAgent: string;
@@ -431,6 +433,7 @@ ${JSON.stringify(timelineSummary, null, 2)}
 
 Script Intelligence Status: ${params.scriptScenesCount} indexed scenes, ${params.scriptContradictionsCount} detected issues.
 
+${params.ragContext ? `Hybrid RAG Top Retrieved Context (Media + Scripts):\n${params.ragContext}\n` : ''}
 User Instruction: "${params.instruction}"`,
       store: false,
       response_format: {
@@ -1407,6 +1410,7 @@ export function buildAutonomousStudioPlan(params: {
 export async function queryScriptKnowledgeBase(params: {
   question: string;
   scenes: Array<ScriptScene & { embeddingJson?: number[] }>;
+  assets?: MediaAsset[];
 }): Promise<{
   answer: string;
   citedScenes: Array<{
@@ -1416,10 +1420,11 @@ export async function queryScriptKnowledgeBase(params: {
     relevance: number;
     excerpt: string;
   }>;
+  ragStats?: { scenesSearched: number; mediaSearched: number; hybridMode: string };
 }> {
-  if (params.scenes.length === 0) {
+  if (params.scenes.length === 0 && (!params.assets || params.assets.length === 0)) {
     return {
-      answer: 'No script documents have been indexed in this project yet. Upload a script first to run continuity queries.',
+      answer: 'No script documents or media transcripts have been indexed in this project yet. Upload a script or clip first to run Hybrid RAG continuity queries.',
       citedScenes: [],
     };
   }
@@ -1431,49 +1436,37 @@ export async function queryScriptKnowledgeBase(params: {
     queryVec = [];
   }
 
-  const terms = params.question
-    .toLowerCase()
-    .split(/\W+/)
-    .filter((t) => t.length > 2);
-
-  const scored = params.scenes.map((sc) => {
-    const vecSim =
-      queryVec.length > 0 && sc.embeddingJson && sc.embeddingJson.length > 0
-        ? cosineSimilarity(queryVec, sc.embeddingJson)
-        : 0;
-    const hay = `${sc.heading} ${sc.charactersJson.join(' ')} ${sc.propsJson.join(' ')} ${sc.rawContent}`.toLowerCase();
-    const kwHits = terms.reduce((acc, term) => (hay.includes(term) ? acc + 0.08 : acc), 0);
-    return { scene: sc, score: Math.min(0.99, Math.max(0.05, vecSim + kwHits)) };
+  const hybrid = retrieveHybridRagContext({
+    query: params.question,
+    queryEmbedding: queryVec,
+    scenes: params.scenes,
+    assets: params.assets ?? [],
+    topK: 8,
   });
 
-  scored.sort((a, b) => b.score - a.score);
-  const topK = scored.slice(0, Math.min(8, scored.length));
+  // Fallback compatibility if cosineSimilarity is referenced
+  void cosineSimilarity;
 
-  const contextText = topK
-    .map(
-      ({ scene }) =>
-        `[Episode ${scene.episodeNumber}, Scene ${scene.sceneNumber} — ${scene.heading} | Location: ${scene.location} | Timeline: ${scene.timelineMarker} | Characters: ${scene.charactersJson.join(', ')} | Props: ${scene.propsJson.join(', ')}]\n${scene.rawContent}`,
-    )
-    .join('\n\n---\n\n');
-
+  const sceneHits = hybrid.results.filter((r) => r.sourceType === 'script_scene');
   const interaction = await withRetry(() =>
     ai.interactions.create({
       model: 'gemini-4-hydrogen',
       system_instruction:
-        'You are the Script Intelligence Agent answering a continuity question strictly from the retrieved script scenes. Cite exact Episode and Scene numbers for every claim. Never invent missing details.',
-      input: `Retrieved Script Scenes:\n${contextText}\n\nQuestion: ${params.question}`,
+        'You are the Script Intelligence Agent answering a continuity question strictly from the retrieved Hybrid RAG context (scripts and media transcripts). Cite exact Episode/Scene numbers or clip names for every claim. Never invent missing details.',
+      input: `Retrieved Hybrid RAG Context (${hybrid.stats.hybridMode}):\n${hybrid.promptContext}\n\nQuestion: ${params.question}`,
       store: false,
     }),
   );
 
   return {
-    answer: interaction.output_text?.trim() || 'Unable to generate an answer from the retrieved scenes.',
-    citedScenes: topK.map(({ scene, score }) => ({
-      episodeNumber: scene.episodeNumber,
-      sceneNumber: scene.sceneNumber,
-      heading: scene.heading,
-      relevance: Math.round(score * 100),
-      excerpt: scene.summary || scene.rawContent.slice(0, 180),
+    answer: interaction.output_text?.trim() || 'Unable to generate an answer from the retrieved context.',
+    citedScenes: sceneHits.map((r) => ({
+      episodeNumber: Number(r.metadata.episodeNumber ?? 1),
+      sceneNumber: String(r.metadata.sceneNumber ?? '1'),
+      heading: String(r.metadata.heading ?? r.title),
+      relevance: Math.round(r.score * 100),
+      excerpt: r.excerpt,
     })),
+    ragStats: hybrid.stats,
   };
 }

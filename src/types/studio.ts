@@ -39,6 +39,11 @@ export interface ProjectRecord {
   fps: number;
   createdAt: string;
   updatedAt: string;
+  mediaCount?: number;
+  scriptCount?: number;
+  exportCount?: number;
+  aiTaskCount?: number;
+  thumbnailAssetId?: number | null;
 }
 
 export interface MediaSceneSegment {
@@ -251,6 +256,27 @@ export interface AiTaskRecord {
   updatedAt: string;
 }
 
+export interface AiEditingSession {
+  sessionId: string;
+  title: string;
+  messageCount: number;
+  lastMessageAt: string;
+  preview: string;
+}
+
+export interface TimelineDiffSummary {
+  prevVersion: number;
+  nextVersion: number;
+  prevClipCount: number;
+  nextClipCount: number;
+  prevDurationSec: number;
+  nextDurationSec: number;
+  aspectRatio: string;
+  silencesCut?: number;
+  captionsAdded?: number;
+  previousTimelineSnapshot?: TimelineState;
+}
+
 export interface AiConversationMessage {
   id: number;
   projectId: number | null;
@@ -259,7 +285,19 @@ export interface AiConversationMessage {
   content: string;
   agentUsed: string;
   planId: number | null;
-  metadataJson: Record<string, unknown>;
+  metadataJson: {
+    sessionId?: string;
+    sessionTitle?: string;
+    autoProduced?: boolean;
+    exportJobId?: number | null;
+    contradictionsFound?: number;
+    attachedFileNames?: string[];
+    followUps?: string[];
+    ragMatches?: number;
+    timelineDiff?: TimelineDiffSummary;
+    agentTrace?: Array<{ agent: string; status: string; detail: string; timestamp?: string }>;
+    [key: string]: unknown;
+  };
   createdAt: string;
 }
 

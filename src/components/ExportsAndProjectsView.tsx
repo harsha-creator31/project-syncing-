@@ -524,16 +524,21 @@ interface SettingsViewProps {
   user: StudioUser;
   onSaveSettings: (settings: UserSettings, displayName: string) => Promise<void>;
   onSignOut: () => void;
+  onDeleteAccount: () => Promise<void>;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
   onSaveSettings,
   onSignOut,
+  onDeleteAccount,
 }) => {
   const [displayName, setDisplayName] = useState(user.displayName || '');
   const [settings, setSettings] = useState<UserSettings>(user.settingsJson);
   const [savedToast, setSavedToast] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -667,6 +672,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
         </div>
       </form>
+
+      <section className="p-5 rounded-xl bg-[#11141B] border border-red-500/30 space-y-3">
+        <div>
+          <h2 className="text-sm font-semibold text-[#F1F5F9]">Privacy & Data Deletion</h2>
+          <p className="text-xs text-[#94A3B8] mt-1 leading-relaxed">
+            This app stores your Google sign-in email, display name, profile photo URL, and the projects, uploaded clips, scripts, exports, and AI editing chats you create here. Deleting your app data permanently removes all of those records and files from the app database and signs you out.
+          </p>
+          <p className="text-[11px] text-[#64748B] mt-1.5 leading-relaxed">
+            To also remove app access from your Google Account itself, visit your Google Account security settings under Third-party apps &amp; services.
+          </p>
+        </div>
+
+        {deleteError && (
+          <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2">
+            {deleteError}
+          </p>
+        )}
+
+        {!confirmDelete ? (
+          <button
+            type="button"
+            onClick={() => setConfirmDelete(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-xs font-medium text-red-300 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Delete All My App Data &amp; Sign Out
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <span className="text-xs text-red-300 mr-1">Permanently delete everything in this app?</span>
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(false)}
+              disabled={deleting}
+              className="px-3 py-1.5 rounded-lg bg-[#191E29] text-xs text-[#CBD5E1] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={async () => {
+                setDeleteError('');
+                setDeleting(true);
+                try {
+                  await onDeleteAccount();
+                } catch (err) {
+                  setDeleteError(err instanceof Error ? err.message : 'Failed to delete data');
+                  setDeleting(false);
+                }
+              }}
+              className="px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-60"
+            >
+              {deleting ? 'Deleting...' : 'Confirm Permanent Delete'}
+            </button>
+          </div>
+        )}
+      </section>
     </div>
   );
 };
